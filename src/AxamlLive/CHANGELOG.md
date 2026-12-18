@@ -2,6 +2,18 @@
 
 All notable changes to AXAML Live are documented in this file.
 
+## [0.4.0] - 19 December 2026
+
+- The element at the editor's cursor is outlined in the preview (select mode in reverse). Turn it off with
+  `axamlLive.previewer.highlightEditorSelection`.
+- Multi-root workspaces: the projects of every folder are found, each view previews with its own app, and adding or
+  removing a folder updates them. Completion, go to definition and hover know the .axaml files of all folders.
+- Clicking the XAML error bar goes to the error's line.
+- Live completion metadata is about 4x faster (framework reference assemblies are skipped).
+- Bindings in views with `x:CompileBindings="False"` are no longer reported as errors.
+- Fixed: a previewer cache that lost its native libraries made every preview crash; it is now made again.
+- Faster frame handling for large previews.
+
 ## [0.3.0] - 24 November 2026
 
 - Custom size: choose Custom in the size menu, then type the width and height or drag the frame's right edge, bottom
