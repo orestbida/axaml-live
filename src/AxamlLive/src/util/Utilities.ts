@@ -40,6 +40,7 @@ export class AppConstants {
 
     static readonly solutionData = "axamlLive.solutionData";
     static readonly selectedSolution = "axamlLive.selectedSolution";
+    static readonly selectedSolutions = "axamlLive.selectedSolutions";
     static readonly previewerHost = "axamlLive.previewerHost";
     static readonly selectHostCommand = "axamlLive.selectPreviewerHost";
 

@@ -74,8 +74,7 @@ public sealed class HoverHandler : HoverHandlerBase {
             return Code(here.Source, "xml") + "\n\nResource in this file";
         }
 
-        var root = _getServer()?.Client.ClientSettings.RootPath ?? _workspace.LastProject?.ProjectDirectory;
-        foreach (var file in AxamlFiles.All(root, _workspace.BufferService, uri)) {
+        foreach (var file in AxamlFiles.All(WorkspaceRoots.Of(_getServer(), _workspace), _workspace.BufferService, uri)) {
             var d = ResourceKeys.In(file.Text).FirstOrDefault(d => d.Key == key);
             if (d != null) {
                 return Code(d.Source, "xml") + $"\n\nResource in {file.Name}";

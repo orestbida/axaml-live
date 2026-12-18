@@ -16,13 +16,16 @@ public static class AxamlFiles {
     static readonly TimeSpan ListLifetime = TimeSpan.FromSeconds(5);
     static readonly HashSet<string> SkippedFolders = new(StringComparer.OrdinalIgnoreCase) { "bin", "obj", "node_modules", "packages" };
 
-    public static IEnumerable<File> All(string? root, BufferService buffers, DocumentUri? except = null) {
-        if (root == null || !Directory.Exists(root)) {
-            yield break;
-        }
+    public static IEnumerable<File> All(string? root, BufferService buffers, DocumentUri? except = null) =>
+        All(root == null ? Array.Empty<string>() : new[] { root }, buffers, except);
 
+    /// <summary>The .axaml files under any of the roots (the folders of a multi-root workspace), each once.</summary>
+    public static IEnumerable<File> All(IEnumerable<string> roots, BufferService buffers, DocumentUri? except = null) {
         var exceptPath = except is null ? null : Path.GetFullPath(Utils.FromUri(except));
-        foreach (var path in Paths(root)) {
+        // a folder inside another folder of the workspace lists the same files
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var paths = roots.Where(Directory.Exists).SelectMany(Paths).Where(p => seen.Add(Path.GetFullPath(p))).ToList();
+        foreach (var path in paths) {
             var uri = DocumentUri.FromFileSystemPath(path);
             if ((except is not null && uri.Equals(except)) || string.Equals(Path.GetFullPath(path), exceptPath, StringComparison.OrdinalIgnoreCase)) {
                 continue;

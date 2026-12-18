@@ -243,3 +243,17 @@ public sealed class LoadRetryTests {
         Assert.Equal(TimeSpan.FromSeconds(60), RoslynProjects.RetryDelay(20));
     }
 }
+
+public sealed class MetadataReferenceTests {
+    [Theory]
+    [InlineData(@"C:\Program Files\dotnet\packs\Microsoft.NETCore.App.Ref\10.0.16\ref\net10.0\System.Collections.dll", true)]
+    [InlineData("/usr/share/dotnet/packs/Microsoft.NETCore.App.Ref/8.0.0/ref/net8.0/Microsoft.CSharp.dll", true)]
+    [InlineData(@"C:\Users\me\.nuget\packages\netstandard.library\2.0.3\build\netstandard2.0\ref\netstandard.dll", true)]
+    [InlineData(@"C:\Program Files\dotnet\packs\Microsoft.NETCore.App.Ref\10.0.16\ref\net10.0\System.Runtime.dll", false)]
+    [InlineData(@"C:\Users\me\.nuget\packages\avalonia\12.2.0\ref\net8.0\Avalonia.Base.dll", false)]
+    [InlineData(@"C:\Users\me\.nuget\packages\communitytoolkit.mvvm\8.4.2\lib\net8.0\CommunityToolkit.Mvvm.dll", false)]
+    [InlineData(@"C:\src\packs\MyLib\bin\Debug\net10.0\MyLib.dll", false)]
+    public void Framework_reference_assemblies_are_skipped_except_System_Runtime(string path, bool skipped) {
+        Assert.Equal(skipped, RoslynProjects.SkippedForMetadata(path));
+    }
+}

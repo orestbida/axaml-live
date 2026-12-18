@@ -1,7 +1,7 @@
 import * as assert from "assert";
 import { BSON } from "bson";
 import { Messages, MessageReader, InputModifier, mapKey } from "../../services/messageParser";
-import { averageLuminance, changedRect, cropRows, FrameRateLimiter, sampleAlpha } from "../../services/frameStats";
+import { averageLuminance, changedRect, cropRows, FrameRateLimiter, sampleAlpha, tightPixels } from "../../services/frameStats";
 import { designTimeConfigProperties } from "../../services/runtimeConfig";
 
 suite("preview protocol message ids", () => {
@@ -176,6 +176,26 @@ suite("frame deltas", () => {
         assert.strictEqual(r.length, 2 * 2 * 4);
         assert.deepStrictEqual([...r.subarray(0, 8)], [...b.subarray((1 * 4 + 1) * 4, (1 * 4 + 3) * 4)]);
         assert.deepStrictEqual([...r.subarray(8, 16)], [...b.subarray((2 * 4 + 1) * 4, (2 * 4 + 3) * 4)]);
+    });
+
+    test("pixels of a designer frame are made 4-byte aligned once, without changing them", () => {
+        // FrameMessage is SequenceId, Format, Data, ...: the pixels start 67 bytes into the message
+        const w = 3;
+        const h = 2;
+        const message = new Uint8Array(67 + w * h * 4 + 16);
+        for (let i = 0; i < message.length; i++) {
+            message[i] = i % 253;
+        }
+        const data = message.subarray(67, 67 + w * h * 4);
+        const tight = tightPixels({ width: w, height: h, stride: w * 4, data });
+        assert.strictEqual(tight.byteOffset % 4, 0);
+        assert.deepStrictEqual([...tight], [...data]);
+        // already aligned: no copy
+        const aligned = new Uint8Array(w * h * 4);
+        assert.strictEqual(tightPixels({ width: w, height: h, stride: w * 4, data: aligned }).buffer, aligned.buffer);
+        // row padding is removed
+        const padded = new Uint8Array((w * 4 + 4) * h).fill(7);
+        assert.strictEqual(tightPixels({ width: w, height: h, stride: w * 4 + 4, data: padded }).length, w * h * 4);
     });
 
     test("a 1000x700 diff is fast", () => {

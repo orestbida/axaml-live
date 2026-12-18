@@ -77,6 +77,15 @@ preview without scaling, so it stays sharp.
 E2E_SUITE=screenshot E2E_AXAML=DashboardView.axaml E2E_SCREENSHOT_DIR=C:/temp/shot node out/test/e2e/runE2E.js <project> "<path to Code.exe>"
 ```
 
+### Multi-root workspaces
+
+`E2E_SUITE=multiRoot` runs on a `.code-workspace` with two folders that each hold an Avalonia app (one with a solution
+file, one without, e.g. from `dotnet new avalonia.mvvm` and `dotnet new avalonia.app` plus `dotnet new sln`):
+
+```
+E2E_SUITE=multiRoot node out/test/e2e/runE2E.js <folder>/multi.code-workspace "<path to Code.exe>"
+```
+
 ### Remote (WSL)
 
 The same tests run with the extension host on Linux and the UI on Windows (Remote - WSL extension required):

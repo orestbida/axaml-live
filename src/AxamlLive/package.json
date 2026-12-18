@@ -318,6 +318,11 @@
             "default": false,
             "description": "Open the previewer automatically when an .axaml file is opened."
           },
+          "axamlLive.previewer.highlightEditorSelection": {
+            "type": "boolean",
+            "default": true,
+            "description": "Outline the element at the editor's cursor in the preview (when the preview shows the file as it is in the editor)."
+          },
           "axamlLive.previewer.syncWithLaunchConfig": {
             "type": "boolean",
             "default": false,

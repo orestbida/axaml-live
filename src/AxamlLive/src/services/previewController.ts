@@ -22,7 +22,7 @@ import {
     themeWrapperDepth,
 } from "../xaml/designTransforms";
 import { Size, clampCustomSize, formFactors, resolveFormFactor } from "../xaml/formFactors";
-import { ViewSource, findElementAcrossViews } from "../xaml/inspect";
+import { TreeNode, ViewSource, controlAtOffset, findElementAcrossViews } from "../xaml/inspect";
 import { onLines } from "../util/lines";
 import { PreviewRequest, RequestLoop, mergePreviewRequests } from "./requestLoop";
 
@@ -156,6 +156,14 @@ export class PreviewController implements vscode.Disposable {
                 if (e.affectsConfiguration("axamlLive.previewer.maxRenderScale")) {
                     this._panel?.setOptions(this.panelOptions);
                 }
+                if (e.affectsConfiguration("axamlLive.previewer.highlightEditorSelection")) {
+                    this.scheduleCursorHighlight(0);
+                }
+            }),
+            vscode.window.onDidChangeTextEditorSelection((e) => {
+                if (this._file && samePath(e.textEditor.document.uri.fsPath, this._file.fsPath)) {
+                    this.scheduleCursorHighlight(80);
+                }
             }),
             vscode.workspace.onDidSaveTextDocument((doc) => {
                 if (this._file && samePath(doc.uri.fsPath, this._file.fsPath)) {
@@ -236,6 +244,12 @@ export class PreviewController implements vscode.Disposable {
                 break;
             case "showLog":
                 logger.show(true);
+                break;
+            case "gotoError":
+                void this.revealXamlError();
+                break;
+            case "cursorHighlightShown":
+                this._cursorHighlightShown = msg.rect ?? undefined;
                 break;
             case "zoom":
                 this._panel?.setZoom(msg.zoom);
@@ -396,6 +410,11 @@ export class PreviewController implements vscode.Disposable {
         }
         if (message && this._session.sendInput(message)) {
             this._inputsForwarded++;
+            if (msg.kind === "pointerReleased" || msg.kind === "key") {
+                // a click or key can change the layout (an expander opens, text is typed): the outline follows it
+                this._tree = undefined;
+                this.scheduleCursorHighlight(300);
+            }
         }
     }
 
@@ -409,6 +428,15 @@ export class PreviewController implements vscode.Disposable {
             this._frameTimes.shift();
         }
         this._lastFrameData = frame.data; // statistics are computed on demand, not per frame
+        const resized =
+            !!this._frameInfo &&
+            (Math.round(frame.width / frame.scale) !== this._frameInfo.logicalWidth ||
+                Math.round(frame.height / frame.scale) !== this._frameInfo.logicalHeight);
+        if (resized) {
+            // another form factor or size lays the view out again without a new XAML result
+            this._tree = undefined;
+            this.scheduleCursorHighlight(150);
+        }
         this._frameInfo = {
             width: frame.width,
             height: frame.height,
@@ -671,6 +699,8 @@ export class PreviewController implements vscode.Disposable {
     }
 
     private stopSession() {
+        this._tree = undefined;
+        this.setCursorHighlight(undefined);
         this._session?.dispose();
         this._session = undefined;
         this._target = undefined;
@@ -783,6 +813,8 @@ export class PreviewController implements vscode.Disposable {
                 });
             }
             this.checkRendered(file, this._framesAtPush);
+            this._tree = undefined;
+            this.scheduleCursorHighlight(400);
             return;
         }
         const line = Math.max((r.line ?? 1) - 1, 0);
@@ -790,6 +822,25 @@ export class PreviewController implements vscode.Disposable {
         const diag = new vscode.Diagnostic(new vscode.Range(line, col, line, col + 1), error, vscode.DiagnosticSeverity.Error);
         diag.source = "AXAML Live Preview";
         this._diagnostics.set(file, [diag]);
+    }
+
+    /** A click on the XAML error under the preview: the error's position in the file, in the editor that shows it. */
+    private async revealXamlError() {
+        const file = this._file;
+        const r = this._lastXaml;
+        if (!file || !r?.line || !(r.message ?? r.error)) {
+            return;
+        }
+        const doc = await vscode.workspace.openTextDocument(file);
+        const line = Math.min(Math.max(r.line - 1, 0), doc.lineCount - 1);
+        const pos = doc.lineAt(line).range.start.translate(0, Math.max((r.column ?? 1) - 1, 0));
+        const position = doc.validatePosition(pos);
+        const visible = vscode.window.visibleTextEditors.find((e) => samePath(e.document.uri.fsPath, file.fsPath));
+        const editor = await vscode.window.showTextDocument(doc, {
+            viewColumn: visible?.viewColumn ?? vscode.ViewColumn.One,
+            selection: new vscode.Selection(position, position),
+        });
+        editor.revealRange(new vscode.Range(position, position), vscode.TextEditorRevealType.InCenterIfOutsideViewport);
     }
 
     /**
@@ -1028,19 +1079,99 @@ export class PreviewController implements vscode.Disposable {
         }
     }
 
+    private _cursorTimer: NodeJS.Timeout | undefined;
+    private _cursorRuns = 0;
+    /** The design window's tree for the last update (layout does not change without one, except animations). */
+    private _tree: { session: PreviewSession; results: number; root: TreeNode } | undefined;
+    private _cursorHighlight: { label: string; x: number; y: number; width: number; height: number } | undefined;
+    /** What the webview draws for it (CSS pixels), as it reports it. */
+    private _cursorHighlightShown: unknown;
+
+    private scheduleCursorHighlight(delay: number) {
+        clearTimeout(this._cursorTimer);
+        this._cursorTimer = setTimeout(() => void this.updateCursorHighlight(), delay);
+    }
+
+    private setCursorHighlight(h: typeof this._cursorHighlight) {
+        if (JSON.stringify(h) !== JSON.stringify(this._cursorHighlight)) {
+            this._cursorHighlight = h;
+            this._panel?.setCursorHighlight(h);
+        }
+    }
+
+    /**
+     * The element at the editor's cursor is outlined in the preview (the reverse of select mode), while the preview
+     * shows exactly the editor's text: otherwise the offsets would point at other elements.
+     */
+    private async updateCursorHighlight() {
+        const run = ++this._cursorRuns;
+        const session = this._session;
+        const inspected = this._inspected;
+        const file = this._file;
+        const editor =
+            file &&
+            (vscode.window.activeTextEditor && samePath(vscode.window.activeTextEditor.document.uri.fsPath, file.fsPath)
+                ? vscode.window.activeTextEditor
+                : vscode.window.visibleTextEditors.find((e) => samePath(e.document.uri.fsPath, file.fsPath)));
+        if (
+            !this.config.get<boolean>("highlightEditorSelection", true) ||
+            !this._panel ||
+            !session ||
+            session.state !== "ready" ||
+            !inspected ||
+            !editor ||
+            !samePath(inspected.file.fsPath, editor.document.uri.fsPath) ||
+            !this._lastXaml ||
+            !!(this._lastXaml.message ?? this._lastXaml.error) ||
+            (inspected.version !== undefined ? inspected.version !== editor.document.version : inspected.text !== editor.document.getText())
+        ) {
+            this.setCursorHighlight(undefined);
+            return;
+        }
+        let root = this._tree?.session === session && this._tree.results === this._xamlResults ? this._tree.root : undefined;
+        if (!root) {
+            const results = this._xamlResults;
+            root = await session.requestTree();
+            if (run !== this._cursorRuns) {
+                return; // a newer cursor move or update meanwhile
+            }
+            // a tree of a window that is not laid out yet (no size) is asked for again next time
+            if (root && (root.width ?? 0) > 0 && this._session === session && results === this._xamlResults) {
+                this._tree = { session, results, root };
+            }
+        }
+        const found = root && controlAtOffset(inspected.text, root, this._wrapperDepth, editor.document.offsetAt(editor.selection.active));
+        if (!found) {
+            this.setCursorHighlight(undefined);
+            return;
+        }
+        const name = found.element.attributes.find((a) => a.name === "x:Name" || a.name === "Name")?.value;
+        this.setCursorHighlight({
+            label: name ? `${found.element.name} ${name}` : found.element.name,
+            x: found.x,
+            y: found.y,
+            width: found.width,
+            height: found.height,
+        });
+    }
+
     /** Select mode: the file being revealed in the editor, whose editor change must not switch the preview. */
     private _revealing: string | undefined;
-    /** x:Class to .axaml file, for views inside the previewed one; rebuilt when the solution model changes. */
-    private _views: { model: sm.Solution; byClass: Map<string, string>; built: number } | undefined;
+    /**
+     * x:Class to .axaml file, for views inside the previewed one; rebuilt when the solution model changes. `misses` are
+     * types that are no view (Button, Grid, ...): every path has them, and they must not make each hover read all files.
+     */
+    private _views: { model: sm.Solution; byClass: Map<string, string>; built: number; misses: Set<string> } | undefined;
 
     private viewSource(fullType: string): ViewSource | undefined {
         const model = sln.getSolutionModel();
         if (!model) {
             return undefined;
         }
-        let file = this._views?.model === model ? this._views.byClass.get(fullType) : undefined;
+        const views = this._views?.model === model ? this._views : undefined;
+        let file = views?.byClass.get(fullType);
         // a class added since (a new view, an x:Class typed later): look again, at most every few seconds
-        if (!file && (this._views?.model !== model || Date.now() - this._views.built > 3000)) {
+        if (!file && !views?.misses.has(fullType) && (!views || Date.now() - views.built > 3000)) {
             const byClass = new Map<string, string>();
             for (const f of model.files) {
                 const cls = /\bx:Class\s*=\s*["']([^"']+)["']/.exec(this.textOf(f.path) ?? "")?.[1];
@@ -1048,8 +1179,11 @@ export class PreviewController implements vscode.Disposable {
                     byClass.set(cls, f.path);
                 }
             }
-            this._views = { model, byClass, built: Date.now() };
+            this._views = { model, byClass, built: Date.now(), misses: views?.misses ?? new Set() };
             file = byClass.get(fullType);
+        }
+        if (!file) {
+            this._views?.misses.add(fullType);
         }
         const text = file ? this.textOf(file) : undefined;
         return file && text !== undefined ? { file, text } : undefined;
@@ -1072,6 +1206,8 @@ export class PreviewController implements vscode.Disposable {
         return {
             lastInspect: this._lastInspect,
             lastHighlight: this._lastHighlight,
+            cursorHighlight: this._cursorHighlight,
+            cursorHighlightShown: this._cursorHighlightShown,
             panel: !!this._panel,
             file: this._file?.fsPath,
             panelState: this._panel?.state,
@@ -1092,6 +1228,9 @@ export class PreviewController implements vscode.Disposable {
             building: !!this._building,
             builds: this._builds,
             solutionParses: sln.parseCount(),
+            panelVisible: this._panel?.visible,
+            panelColumn: this._panel?.viewColumn,
+            solutionProjects: sln.getSolutionModel()?.projects.map((p) => p.name),
             preview: {
                 frames: this._frames,
                 frame: this._frameInfo && {
@@ -1120,6 +1259,7 @@ export class PreviewController implements vscode.Disposable {
         clearTimeout(this._optionsTimer);
         clearTimeout(this._watchdog);
         clearTimeout(this._renderCheck);
+        clearTimeout(this._cursorTimer);
         this.stopSession();
         this._panel?.dispose();
         this._disposables.forEach((d) => d.dispose());

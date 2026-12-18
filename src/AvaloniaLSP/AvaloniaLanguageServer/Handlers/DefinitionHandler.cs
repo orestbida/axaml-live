@@ -55,8 +55,7 @@ public sealed class DefinitionHandler : DefinitionHandlerBase {
 
     /// <summary>Where a resource key is defined in the workspace's other .axaml files (App.axaml, dictionaries).</summary>
     IEnumerable<Location> ResourceInOtherFiles(string key, DocumentUri current) {
-        var root = _getServer()?.Client.ClientSettings.RootPath ?? _workspace.LastProject?.ProjectDirectory;
-        foreach (var file in AxamlFiles.All(root, _workspace.BufferService, current)) {
+        foreach (var file in AxamlFiles.All(WorkspaceRoots.Of(_getServer(), _workspace), _workspace.BufferService, current)) {
             foreach (var d in ResourceKeys.In(file.Text).Where(d => d.Key == key)) {
                 var doc = new XamlDocument(file.Text);
                 yield return new Location { Uri = DocumentUri.FromFileSystemPath(file.Path), Range = doc.RangeOf(d.Offset, d.Length) };

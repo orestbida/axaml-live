@@ -123,6 +123,24 @@ export function changedRect(prev: Uint8Array, next: Uint8Array, width: number, h
     return { x: left, y: top, width: right - left + 1, height: bottom - top + 1 };
 }
 
+/**
+ * Frame pixels without row padding, at a 4-byte aligned offset. Pixels arrive as a view into the designer's message at
+ * an odd offset; the view is copied once here, so changedRect compares the 32-bit pixels of the next frame against it
+ * without copying both frames again. An aligned view without padding is returned as is.
+ */
+export function tightPixels(frame: { width: number; height: number; stride: number; data: Uint8Array }): Uint8Array {
+    const row = frame.width * 4;
+    if (!frame.stride || frame.stride === row) {
+        const pixels = frame.data.subarray(0, row * frame.height);
+        return pixels.byteOffset % 4 === 0 ? pixels : new Uint8Array(pixels);
+    }
+    const out = new Uint8Array(row * frame.height);
+    for (let y = 0; y < frame.height; y++) {
+        out.set(frame.data.subarray(y * frame.stride, y * frame.stride + row), y * row);
+    }
+    return out;
+}
+
 /** Copies a rectangle out of a tightly packed RGBA frame. */
 export function cropRows(data: Uint8Array, width: number, r: Rect): Uint8Array {
     const out = new Uint8Array(r.width * r.height * 4);

@@ -37,7 +37,7 @@ public class CompletionHandler : CompletionHandlerBase {
         int cursor = fullDoc.OffsetOf(request.Position.Line, request.Position.Character);
 
         var style = StyleCompletion.Complete(text, fullText, cursor, metadata,
-            () => AxamlFiles.All(RootPath, _workspace.BufferService, request.TextDocument.Uri));
+            () => AxamlFiles.All(WorkspaceRoots.Of(_getServer(), _workspace), _workspace.BufferService, request.TextDocument.Uri));
         if (style != null) {
             return Replacing(style.Items, text, style.Start, request.Position);
         }
@@ -132,8 +132,6 @@ public class CompletionHandler : CompletionHandlerBase {
             TextEdit = new TextEditOrInsertReplaceEdit(new TextEdit { Range = range, NewText = i.InsertText ?? i.Label }),
         }), isIncomplete: false);
     }
-
-    string? RootPath => _getServer()?.Client.ClientSettings.RootPath ?? _workspace.LastProject?.ProjectDirectory;
 
     static Position OffsetToPosition(string text, int offset) {
         offset = Math.Clamp(offset, 0, text.Length);

@@ -97,6 +97,74 @@ export function findElementByPath(
     return found.pathIndex < index + 1 + skip ? { element: start, pathIndex: index } : found;
 }
 
+/** The designer's logical tree as the designer hook reports it: bounds in logical pixels of the design window. */
+export interface TreeNode extends PathStep {
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    /** Not effectively visible (IsVisible false on it or an ancestor). */
+    hidden?: boolean;
+    children?: TreeNode[];
+}
+
+export interface ControlAtCursor {
+    element: XmlElement;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+}
+
+/** The innermost element whose text (start tag to end tag) contains the offset. */
+export function elementAtOffset(root: XmlElement, offset: number): XmlElement | undefined {
+    if (offset < root.start || offset >= root.end) {
+        return undefined;
+    }
+    let current = root;
+    for (;;) {
+        const next = current.children.find((c): c is XmlElement => c.kind === "element" && c.start <= offset && offset < c.end);
+        if (!next) {
+            return current;
+        }
+        current = next;
+    }
+}
+
+/**
+ * The control the designer created for the element at `offset` (the editor's cursor), with its bounds: the reverse of
+ * select mode. Each node of the designer's tree is mapped to the XAML with findElementByPath; the element at the cursor,
+ * or the nearest of its ancestors that became a control (not property elements, styles or template content, which has
+ * no single control), is looked up among them. The root element (the whole view) is not reported.
+ */
+export function controlAtOffset(xaml: string, tree: TreeNode, wrapperDepth: number, offset: number): ControlAtCursor | undefined {
+    const root = parsed(xaml);
+    const at = root && elementAtOffset(root, offset);
+    if (!root || !at) {
+        return undefined;
+    }
+    const controls = new Map<number, TreeNode>(); // element start -> the first (outermost) control made from it
+    const visit = (node: TreeNode, path: PathStep[]) => {
+        const here = [...path, { type: node.type, fullType: node.fullType, index: node.index }];
+        const found = findElementByPath(xaml, here, wrapperDepth);
+        if (found && found.pathIndex === here.length - 1 && !controls.has(found.element.start)) {
+            controls.set(found.element.start, node);
+        }
+        node.children?.forEach((c) => visit(c, here));
+    };
+    visit(tree, []);
+    for (let el: XmlElement | undefined = at; el && el !== root; el = el.parent) {
+        const node = controls.get(el.start);
+        if (node) {
+            if (node.hidden || node.width === undefined || node.height === undefined) {
+                return undefined; // the element is the control, but nothing of it is shown
+            }
+            return { element: el, x: node.x ?? 0, y: node.y ?? 0, width: node.width, height: node.height };
+        }
+    }
+    return undefined;
+}
+
 /** An .axaml file and its text (the editor's when it is open). */
 export interface ViewSource {
     file: string;

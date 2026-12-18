@@ -48,6 +48,12 @@
     $("overlayBuild").onclick = () => send({ type: "build" });
     $("log").onclick = () => send({ type: "showLog" });
     $("status").onclick = () => send({ type: "selectHost" });
+    $("xamlError").onclick = () => {
+        // not when text was selected (to copy the message)
+        if ($("xamlError").classList.contains("has-line") && !String(window.getSelection() || "")) {
+            send({ type: "gotoError" });
+        }
+    };
     $("zoomIn").onclick = () => step(1);
     $("zoomOut").onclick = () => step(-1);
     zoomSelect.onchange = () => {
@@ -251,6 +257,7 @@
         refreshDropdowns();
         reportView(stageW, stageH);
         renderHighlight();
+        renderCursorHighlight();
         renderOutline();
         drawRulers();
     }
@@ -544,6 +551,33 @@
             highlightBox.classList.toggle("label-right", r.x * zoom + label.offsetWidth > frameWidth);
         }
     }
+    // the element at the editor's cursor: an outline that stays while select mode is off
+    let cursorHighlight = null; // { x, y, width, height, label } in logical coordinates
+    let cursorShown = "null";
+    function renderCursorHighlight() {
+        const box = $("cursorHighlight");
+        const r = selectMode ? null : cursorHighlight;
+        box.style.display = r ? "block" : "none";
+        // what is drawn, in CSS pixels of the frame (tests and the debug state read it)
+        const shown = JSON.stringify(
+            r && { left: r.x * zoom, top: r.y * zoom, width: r.width * zoom, height: r.height * zoom, label: r.label }
+        );
+        if (shown !== cursorShown) {
+            cursorShown = shown;
+            send({ type: "cursorHighlightShown", rect: JSON.parse(shown) });
+        }
+        if (r) {
+            box.style.left = r.x * zoom + "px";
+            box.style.top = r.y * zoom + "px";
+            box.style.width = r.width * zoom + "px";
+            box.style.height = r.height * zoom + "px";
+            const label = $("cursorHighlightLabel");
+            label.textContent = r.label;
+            const frameWidth = box.parentElement ? box.parentElement.clientWidth : Infinity;
+            box.classList.toggle("label-inside", r.y * zoom < label.offsetHeight);
+            box.classList.toggle("label-right", r.x * zoom + label.offsetWidth > frameWidth);
+        }
+    }
     function setSelectMode(on) {
         selectMode = on;
         $("selectElement").classList.toggle("checked", on);
@@ -553,6 +587,7 @@
             highlight = null;
         }
         renderHighlight();
+        renderCursorHighlight();
     }
     $("selectElement").onclick = () => setSelectMode(!selectMode);
     const forwarding = () => options.inputEnabled || selectMode;
@@ -714,6 +749,10 @@
                 highlight = msg.rect || null;
                 renderHighlight();
                 break;
+            case "cursorHighlight":
+                cursorHighlight = msg.rect || null;
+                renderCursorHighlight();
+                break;
             case "options":
                 options = msg.options;
                 $("theme").value = options.theme;
@@ -754,8 +793,10 @@
                 $("overlayDetails").textContent = state.details || "";
                 $("overlayBuild").style.display = state.canBuild ? "inline-block" : "none";
                 const err = xaml && xaml.error;
-                $("xamlError").className = "xaml-error" + (err && state.status === "ready" ? " show" : "");
+                $("xamlError").className =
+                    "xaml-error" + (err && state.status === "ready" ? " show" : "") + (err && xaml.line ? " has-line" : "");
                 $("xamlError").textContent = err ? (xaml.line ? "Line " + xaml.line + ": " : "") + err : "";
+                $("xamlError").title = err && xaml.line ? "Go to line " + xaml.line : "";
                 break;
             }
         }

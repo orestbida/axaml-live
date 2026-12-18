@@ -303,8 +303,23 @@ public sealed class RoslynProjects : IDisposable {
         var main = outputs.Last(); // the requested project is emitted last (after its references)
         return new[] { main }
             .Concat(outputs.Where(o => o != main))
-            .Concat(references.Distinct(StringComparer.OrdinalIgnoreCase).Where(File.Exists))
+            .Concat(references.Distinct(StringComparer.OrdinalIgnoreCase).Where(r => !SkippedForMetadata(r) && File.Exists(r)))
             .ToArray();
+    }
+
+    /// <summary>
+    /// Framework reference assemblies (the SDK's reference packs, the netstandard and .NET Framework facades): about 170
+    /// assemblies with nothing for XAML, which made reading the metadata take seconds on every C# save. The metadata of a
+    /// build (deps.json) does not have them either. System.Runtime is kept for clr-namespace:System (sys:String,
+    /// sys:Double).
+    /// </summary>
+    public static bool SkippedForMetadata(string referencePath) {
+        var path = referencePath.Replace('\\', '/');
+        var frameworkReference =
+            Regex.IsMatch(path, @"/packs/[^/]+\.Ref/", RegexOptions.IgnoreCase)
+            || path.Contains("/netstandard.library/", StringComparison.OrdinalIgnoreCase)
+            || path.Contains("/microsoft.netframework.referenceassemblies", StringComparison.OrdinalIgnoreCase);
+        return frameworkReference && !string.Equals(Path.GetFileName(path), "System.Runtime.dll", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>Earlier emits of the project. One still in use (or another server's) cannot be deleted and is tried next time.</summary>

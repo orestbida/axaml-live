@@ -6,7 +6,7 @@ import { formFactorLabel, formFactors } from "../xaml/formFactors";
 import * as zlib from "zlib";
 import { promisify } from "util";
 import * as fs from "fs";
-import { changedRect, cropRows } from "../services/frameStats";
+import { changedRect, cropRows, tightPixels } from "../services/frameStats";
 
 export type PanelStatus = "idle" | "starting" | "building" | "ready" | "error";
 
@@ -32,6 +32,14 @@ export interface PanelOptions {
     customWidth?: number;
     customHeight?: number;
     rulers: boolean;
+}
+
+export interface CursorHighlight {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    label: string;
 }
 
 export interface FrameMessage {
@@ -131,6 +139,10 @@ export class WebPreviewerPanel implements vscode.Disposable {
 
     public get visible() {
         return this._panel.visible;
+    }
+
+    public get viewColumn() {
+        return this._panel.viewColumn;
     }
 
     public setTitle(file: vscode.Uri) {
@@ -254,6 +266,14 @@ export class WebPreviewerPanel implements vscode.Disposable {
         this._panel.webview.postMessage({ type: "testDrag", edge, dx, dy });
     }
 
+    private _cursorHighlight: CursorHighlight | undefined;
+
+    /** Outline of the element at the editor's cursor (logical coordinates of the previewed view); undefined hides it. */
+    public setCursorHighlight(rect: CursorHighlight | undefined) {
+        this._cursorHighlight = rect;
+        this._panel.webview.postMessage({ type: "cursorHighlight", rect });
+    }
+
     /** Select mode: box around the control under the pointer (logical coordinates of the previewed view). */
     public setHighlight(rect: { x: number; y: number; width: number; height: number; label: string; selected: boolean } | undefined) {
         this._panel.webview.postMessage({ type: "highlight", rect });
@@ -266,6 +286,7 @@ export class WebPreviewerPanel implements vscode.Disposable {
     private postAll() {
         this.setOptions(this._options);
         this.postState();
+        this._panel.webview.postMessage({ type: "cursorHighlight", rect: this._cursorHighlight });
         this._shown = undefined;
         this._inFlight = [];
         if (this._lastFrame) {
@@ -356,6 +377,7 @@ export class WebPreviewerPanel implements vscode.Disposable {
             <div id="frameBox" class="frame-box">
                 <canvas id="canvas" tabindex="0"></canvas>
                 <div id="highlight" class="highlight"><span id="highlightLabel"></span></div>
+                <div id="cursorHighlight" class="cursor-highlight"><span id="cursorHighlightLabel"></span></div>
                 <div id="resizeOutline" class="resize-outline"><span id="resizeLabel"></span></div>
                 <div class="resize-handle handle-e" data-edge="e" title="Drag to change the width"></div>
                 <div class="resize-handle handle-s" data-edge="s" title="Drag to change the height"></div>
@@ -370,19 +392,6 @@ export class WebPreviewerPanel implements vscode.Disposable {
 </body>
 </html>`;
     }
-}
-
-/** Frame pixels without row padding. */
-function tightPixels(frame: FrameMessage): Uint8Array {
-    const row = frame.width * 4;
-    if (!frame.stride || frame.stride === row) {
-        return frame.data.subarray(0, row * frame.height);
-    }
-    const out = new Uint8Array(row * frame.height);
-    for (let y = 0; y < frame.height; y++) {
-        out.set(frame.data.subarray(y * frame.stride, y * frame.stride + row), y * row);
-    }
-    return out;
 }
 
 /**

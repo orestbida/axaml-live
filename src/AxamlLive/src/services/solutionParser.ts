@@ -9,6 +9,7 @@ import { AppConstants, logger, samePath, isUnder } from "../util/Utilities";
 import { getDotnetRuntimePath } from "../runtimeManager";
 import { projectFromLaunchConfigurations } from "./launchConfig";
 import { collectText } from "../util/lines";
+import { mergeSolutions, solutionTarget, solutionsByFolder } from "./solutionTargets";
 
 let _context: vscode.ExtensionContext;
 let _model: sln.Solution | undefined;
@@ -58,48 +59,72 @@ export async function ensureSolutionModel(): Promise<sln.Solution | undefined> {
     return _model ?? (await (_parsing ?? buildSolutionModel()));
 }
 
-/**
- * Finds the solution file to use. Supports `.sln` and `.slnx` (#162).
- * When there are several, asks the user once and remembers the choice (#101).
- * Falls back to the workspace folder, which the parser scans for project files.
- */
-async function getSolutionFile(): Promise<string | undefined> {
-    const files = await vscode.workspace.findFiles("**/*.{sln,slnx}", "**/{bin,obj,node_modules,.git}/**");
-    if (files.length === 0) {
-        return vscode.workspace.workspaceFolders?.[0].uri.fsPath;
-    }
-    if (files.length === 1) {
-        return files[0].fsPath;
-    }
+const solutionGlob = "**/*.{sln,slnx}";
+const solutionExclude = "**/{bin,obj,node_modules,.git}/**";
 
-    const saved = _context.workspaceState.get<string>(AppConstants.selectedSolution);
-    if (saved && files.some((f) => samePath(f.fsPath, saved))) {
-        return saved;
+/** Solution chosen per workspace folder (folder path -> solution path). */
+function rememberedSolutions(): Record<string, string> {
+    return _context.workspaceState.get<Record<string, string>>(AppConstants.selectedSolutions, {});
+}
+
+async function rememberSolution(folder: string, solution: string) {
+    await _context.workspaceState.update(AppConstants.selectedSolutions, { ...rememberedSolutions(), [folder]: solution });
+}
+
+/**
+ * What the solution parser runs on: per workspace folder (all folders of a multi-root workspace) its solution
+ * (`.sln` or `.slnx`, #162), or the folder itself when it has none (the parser scans it for project files). When a
+ * folder has several solutions, the user is asked once and the choice is remembered (#101).
+ */
+async function getSolutionTargets(): Promise<string[]> {
+    const folders = (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === "file").map((f) => f.uri.fsPath);
+    const files = (await vscode.workspace.findFiles(solutionGlob, solutionExclude)).map((f) => f.fsPath);
+    const legacy = _context.workspaceState.get<string>(AppConstants.selectedSolution); // single choice of earlier versions
+    const targets: string[] = [];
+    for (const [folder, solutions] of solutionsByFolder(folders, files)) {
+        const remembered = rememberedSolutions()[folder] ?? legacy;
+        targets.push(solutionTarget(folder, solutions, remembered) ?? (await pickSolution(folder, solutions)));
     }
-    return await pickSolution(files);
+    return targets;
 }
 
 export async function selectSolution(): Promise<string | undefined> {
-    const files = await vscode.workspace.findFiles("**/*.{sln,slnx}", "**/{bin,obj,node_modules,.git}/**");
+    const files = await vscode.workspace.findFiles(solutionGlob, solutionExclude);
     if (files.length === 0) {
         vscode.window.showInformationMessage("No .sln or .slnx files found in the workspace.");
         return;
     }
-    const picked = await pickSolution(files);
-    if (picked) {
-        await buildSolutionModel();
+    const picked = await vscode.window.showQuickPick(
+        files
+            .map((f) => f.fsPath)
+            .sort((a, b) => a.length - b.length)
+            .map((f) => ({ label: path.basename(f), description: vscode.workspace.asRelativePath(f), path: f })),
+        { placeHolder: "Select the solution to use for the Avalonia previewer" }
+    );
+    if (!picked) {
+        return undefined;
     }
-    return picked;
+    // the choice is for the folder that holds it; other folders keep theirs
+    const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(picked.path))?.uri.fsPath;
+    const owner = folder && solutionsByFolder([folder], [picked.path]).get(folder)?.length ? folder : undefined;
+    if (owner) {
+        await rememberSolution(owner, picked.path);
+    }
+    await buildSolutionModel();
+    return picked.path;
 }
 
-async function pickSolution(files: vscode.Uri[]): Promise<string | undefined> {
-    const sorted = files.map((f) => f.fsPath).sort((a, b) => a.length - b.length);
+async function pickSolution(folder: string, solutions: string[]): Promise<string> {
+    const sorted = [...solutions].sort((a, b) => a.length - b.length);
+    const multiRoot = (vscode.workspace.workspaceFolders?.length ?? 0) > 1;
     const picked = await vscode.window.showQuickPick(
         sorted.map((f) => ({ label: path.basename(f), description: vscode.workspace.asRelativePath(f), path: f })),
-        { placeHolder: "Multiple solutions found. Select the one to use for the Avalonia previewer" }
+        {
+            placeHolder: `Multiple solutions found${multiRoot ? ` in ${path.basename(folder)}` : ""}. Select the one to use for the Avalonia previewer`,
+        }
     );
     const result = picked?.path ?? sorted[0];
-    await _context.workspaceState.update(AppConstants.selectedSolution, result);
+    await rememberSolution(folder, result);
     return result;
 }
 
@@ -112,12 +137,40 @@ export function parseCount(): number {
 
 async function parseSolution(): Promise<sln.Solution | undefined> {
     _parses++;
-    const solutionPath = await getSolutionFile();
-    if (!solutionPath) {
+    const targets = await getSolutionTargets();
+    if (!targets.length) {
         logger.warn("No workspace folder; nothing to parse.");
         return undefined;
     }
 
+    // each folder by its own parser (each can pin its own SDK in global.json); a folder that fails does not hide the
+    // projects of the others
+    const results = await Promise.allSettled(targets.map((t) => parseTarget(t)));
+    const parsed = results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+    const failed = results.flatMap((r, i) => (r.status === "rejected" ? [{ target: targets[i], reason: r.reason }] : []));
+    if (!parsed.length) {
+        throw failed[0].reason;
+    }
+    failed.forEach((f) => logger.warn(`Failed to parse ${f.target}: ${f.reason}`));
+    const model = mergeSolutions(parsed);
+    _model = model;
+    await _context.workspaceState.update(AppConstants.solutionData, model);
+
+    const dataFile = getSolutionDataFile();
+    await fs.ensureDir(path.dirname(dataFile));
+    // written next to it and renamed: the language server must never read a half-written file
+    const tmp = `${dataFile}.${process.pid}.tmp`;
+    await fs.writeFile(tmp, JSON.stringify(model, null, 2), "utf-8");
+    await fs.move(tmp, dataFile, { overwrite: true });
+
+    logger.info(
+        `Solution parsed: ${model.projects.length} project(s), ${model.files.length} XAML file(s)` +
+            (targets.length > 1 ? ` from ${parsed.length} of ${targets.length} workspace folders` : "")
+    );
+    return model;
+}
+
+async function parseTarget(solutionPath: string): Promise<sln.Solution> {
     const parserLocation = path.join(_context.extensionPath, "solutionParserTool", "SolutionParser.dll");
     const dotnet = await getDotnetRuntimePath();
 
@@ -143,19 +196,7 @@ async function parseSolution(): Promise<sln.Solution | undefined> {
         });
     });
 
-    const model = parseSolutionParserOutput(json) as sln.Solution;
-    _model = model;
-    await _context.workspaceState.update(AppConstants.solutionData, model);
-
-    const dataFile = getSolutionDataFile();
-    await fs.ensureDir(path.dirname(dataFile));
-    // written next to it and renamed: the language server must never read a half-written file
-    const tmp = `${dataFile}.${process.pid}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(model, null, 2), "utf-8");
-    await fs.move(tmp, dataFile, { overwrite: true });
-
-    logger.info(`Solution parsed: ${model.projects.length} project(s), ${model.files.length} XAML file(s)`);
-    return model;
+    return parseSolutionParserOutput(json) as sln.Solution;
 }
 
 /**

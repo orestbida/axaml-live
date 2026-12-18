@@ -32,6 +32,10 @@ Create a project from VS Code (**AXAML Live: Create a new Avalonia Project**) or
 Open the folder, open an `.axaml` file and click **Show preview** in the editor toolbar (or turn on
 `axamlLive.previewer.autoOpen`). If the project was never built, it is built automatically.
 
+Multi-root workspaces work too: the projects of every folder are found (its solution, or its project files when it
+has none), and each view previews with the app project it belongs to. When a folder has several solutions, you are
+asked once which one to use (**AXAML Live: Select solution** changes it).
+
 ## Previewer
 
 - The preview updates while you type; saving is not needed. To update it only on save, set
@@ -39,6 +43,8 @@ Open the folder, open an `.axaml` file and click **Show preview** in the editor 
 - Mouse, wheel and keyboard input is sent to the previewed UI. The keyboard button in the toolbar turns this off.
 - Select an element (inspect button in the toolbar): click a control in the preview to select its element in the
   editor, also inside views the file uses (the element is selected in that view's file). Esc ends select mode.
+- The other way round: the element at the editor's cursor is outlined (dashed) in the preview. Turn it off with
+  `axamlLive.previewer.highlightEditorSelection`.
 - Zoom with -/+ or Ctrl+Wheel, or use Fit All and Fit Width. The preview is rendered at the zoomed size.
 - Theme: the app theme, Light or Dark.
 - Sizes: the view's design size, Desktop (1920x1080), Phone (390x844) and Tablet (768x1024); landscape with
@@ -104,6 +110,7 @@ Open the folder, open an `.axaml` file and click **Show preview** in the editor 
 | `axamlLive.previewer.updateDelay` | `300` | milliseconds before unsaved changes are sent |
 | `axamlLive.previewer.buildIfNeeded` | `true` | build automatically when there is no build output |
 | `axamlLive.previewer.hostProject` | `""` | the app project that hosts the preview |
+| `axamlLive.previewer.highlightEditorSelection` | `true` | outline the element at the editor's cursor in the preview |
 | `axamlLive.previewer.syncWithLaunchConfig` | `false` | use the project started by launch.json |
 | `axamlLive.build.useInstalledSdk` | `false` | when global.json asks for a .NET SDK that is not installed, build with the installed one |
 | `axamlLive.showStyleAdornments` | `true` | show style badges |

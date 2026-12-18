@@ -31,18 +31,49 @@ internal static class StartupHook {
         for (int i = 0; i < 1200; i++) {
             try {
                 if (Inspector.TrySubscribe()) {
+                    // requests of the extension (one line each) arrive on the designer's standard input
+                    new Thread(ReadCommands) { IsBackground = true, Name = "AXAML Live designer hook commands" }.Start();
                     return;
                 }
             } catch (Exception e) {
-                Console.Out.WriteLine("AXAML_LIVE {\"kind\":\"error\",\"message\":" + Json.String(e.Message) + "}");
-                Console.Out.Flush();
+                Write("{\"kind\":\"error\",\"message\":" + Json.String(e.Message) + "}");
                 return;
             }
             Thread.Sleep(100);
         }
     }
 
+    /// <summary>
+    /// "tree &lt;id&gt;": the logical tree of the design window with the bounds of each element, answered as
+    /// AXAML_LIVE {"kind":"tree","id":...,"root":{...}}. The editor's cursor is shown in the preview with it.
+    /// </summary>
+    static void ReadCommands() {
+        try {
+            string? line;
+            while ((line = Console.In.ReadLine()) != null) {
+                var parts = line.Trim().Split(' ');
+                if (parts.Length == 2 && parts[0] == "tree" && Inspector.Current is { } inspector) {
+                    inspector.PostTree(parts[1]);
+                }
+            }
+        } catch (Exception e) {
+            Write("{\"kind\":\"error\",\"message\":" + Json.String(e.Message) + "}");
+        }
+    }
+
+    /// <summary>One line on stdout; lines of the UI thread and the command thread never mix.</summary>
+    static void Write(string json) {
+        lock (typeof(StartupHook)) {
+            Console.Out.WriteLine("AXAML_LIVE " + json);
+            Console.Out.Flush();
+        }
+    }
+
     sealed class Inspector : IObserver<object> {
+        public static Inspector? Current { get; private set; }
+        /// <summary>The top-level of the last input event: the design window when the designer's own field is not found.</summary>
+        object? _lastRoot;
+        const int MaxTreeNodes = 5000;
         readonly Assembly _base;
         readonly MethodInfo _hitTest;
         readonly MethodInfo _visualParent;
@@ -86,9 +117,10 @@ internal static class StartupHook {
             var preProcess = manager.GetType().GetProperty("PreProcess")?.GetValue(manager)
                 ?? observable.GetProperty("PreProcess")?.GetValue(manager);
             // IObserver<object> is an IObserver<RawInputEventArgs> (contravariance)
-            observable.GetMethod("Subscribe")!.Invoke(preProcess, new object[] { new Inspector(baseAssembly) });
-            Console.Out.WriteLine("AXAML_LIVE {\"kind\":\"ready\"}");
-            Console.Out.Flush();
+            var inspector = new Inspector(baseAssembly);
+            observable.GetMethod("Subscribe")!.Invoke(preProcess, new object[] { inspector });
+            Current = inspector;
+            Write("{\"kind\":\"ready\"}");
             return true;
         }
 
@@ -96,8 +128,7 @@ internal static class StartupHook {
             try {
                 Handle(e);
             } catch (Exception ex) {
-                Console.Out.WriteLine("AXAML_LIVE {\"kind\":\"error\",\"message\":" + Json.String(ex.Message) + "}");
-                Console.Out.Flush();
+                Write("{\"kind\":\"error\",\"message\":" + Json.String(ex.Message) + "}");
             }
         }
 
@@ -126,6 +157,7 @@ internal static class StartupHook {
                 return;
             }
 
+            _lastRoot = root;
             var hit = _hitTest.Invoke(null, new[] { root, position });
             var json = Describe(hit, root);
             var report = kind == "Move" ? "hover" : "select";
@@ -137,8 +169,78 @@ internal static class StartupHook {
                 _lastHover = json;
             }
 
-            Console.Out.WriteLine("AXAML_LIVE {\"kind\":\"" + report + "\",\"path\":" + json + "}");
-            Console.Out.Flush();
+            Write("{\"kind\":\"" + report + "\",\"path\":" + json + "}");
+        }
+
+        /// <summary>Answers a tree request on the UI thread (the logical tree may only be read there).</summary>
+        public void PostTree(string id) {
+            var dispatcher = _base.GetType("Avalonia.Threading.Dispatcher", throwOnError: true)!;
+            var ui = dispatcher.GetProperty("UIThread", BindingFlags.Public | BindingFlags.Static)!.GetValue(null);
+            var invoke = dispatcher.GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                .First(m => m.Name == "InvokeAsync" && m.GetParameters().Length == 1 && m.GetParameters()[0].ParameterType == typeof(Action));
+            invoke.Invoke(ui, new object[] { new Action(() => {
+                try {
+                    var root = DesignWindow() ?? _lastRoot;
+                    if (root == null) {
+                        Write("{\"kind\":\"tree\",\"id\":" + Json.String(id) + "}");
+                        return;
+                    }
+
+                    var sb = new StringBuilder("{\"kind\":\"tree\",\"id\":").Append(Json.String(id)).Append(",\"root\":");
+                    int count = 0;
+                    AppendNode(sb, root, root, 0, ref count);
+                    Write(sb.Append('}').ToString());
+                } catch (Exception ex) {
+                    Write("{\"kind\":\"tree\",\"id\":" + Json.String(id) + ",\"message\":" + Json.String(ex.Message) + "}");
+                }
+            }) });
+        }
+
+        /// <summary>The window the designer shows now (Avalonia 11 and 12 keep it in a static field).</summary>
+        static object? DesignWindow() {
+            var designer = AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(a => a.GetName().Name == "Avalonia.DesignerSupport");
+            return designer?.GetType("Avalonia.DesignerSupport.Remote.RemoteDesignerEntryPoint")
+                ?.GetField("s_currentWindow", BindingFlags.NonPublic | BindingFlags.Static)?.GetValue(null);
+        }
+
+        /// <summary>An element with its bounds, visibility and logical children; index as in <see cref="Describe"/>.</summary>
+        void AppendNode(StringBuilder sb, object element, object root, int index, ref int count) {
+            count++;
+            var name = element.GetType().Name;
+            int tick = name.IndexOf('`');
+            if (tick >= 0) {
+                name = name.Substring(0, tick);
+            }
+
+            sb.Append("{\"type\":").Append(Json.String(name)).Append(",\"fullType\":").Append(Json.String(element.GetType().FullName ?? name))
+                .Append(",\"index\":").Append(index);
+            if (Prop(element.GetType(), "IsEffectivelyVisible")?.GetValue(element) is bool visible && !visible) {
+                sb.Append(",\"hidden\":true");
+            }
+
+            AppendBounds(sb, element, root);
+            if (_logicalChildren.GetValue(element) is IEnumerable children) {
+                var perType = new Dictionary<Type, int>();
+                bool first = true;
+                foreach (var child in children) {
+                    if (child == null || count >= MaxTreeNodes) {
+                        continue;
+                    }
+
+                    var t = child.GetType();
+                    perType.TryGetValue(t, out var i);
+                    perType[t] = i + 1;
+                    sb.Append(first ? ",\"children\":[" : ",");
+                    first = false;
+                    AppendNode(sb, child, root, i, ref count);
+                }
+
+                if (!first) {
+                    sb.Append(']');
+                }
+            }
+
+            sb.Append('}');
         }
 
         /// <summary>Path from the top-level to the user's control under the pointer (not template parts).</summary>

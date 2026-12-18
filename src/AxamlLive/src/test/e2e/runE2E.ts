@@ -26,7 +26,13 @@ function prepareUserSettings(userDataDir: string) {
         /* new profile */
     }
     settings["window.newWindowDimensions"] = process.env.E2E_MAXIMIZED === "0" ? "default" : "maximized";
-    delete settings["axamlLive.previewer.defaultZoom"]; // left over by an interrupted run: previews start at 100%
+    // left over by an interrupted run: every run starts from the defaults
+    for (const key of ["defaultZoom", "fpsLimit", "highlightEditorSelection"]) {
+        delete settings[`axamlLive.previewer.${key}`];
+    }
+    // files open in their own tabs: a preview tab would replace the main editor, closing a test file would then leave
+    // the editor group empty and VS Code would move the preview behind the editor (hidden previews run at 2 fps)
+    settings["workbench.editor.enablePreview"] = false;
     // an installed copy of the extension (from the Marketplace) must not be updated during a run: the update restarts
     // the extension host, which ends the run
     settings["extensions.autoUpdate"] = false;
@@ -94,6 +100,11 @@ async function main() {
                 "--disable-extension",
                 "AvaloniaCommunity.vscode-avalonia-community",
                 "--disable-workspace-trust",
+                // render at full speed when the window is covered or on another desktop: frame counts and timings
+                // must not depend on what else is on the screen
+                "--disable-renderer-backgrounding",
+                "--disable-backgrounding-occluded-windows",
+                "--disable-features=CalculateNativeWinOcclusion",
                 // use the real extensions folder: the .NET runtime extension is a dependency
                 "--extensions-dir",
                 process.env.E2E_EXTENSIONS_DIR ?? path.join(os.homedir(), ".vscode", "extensions"),

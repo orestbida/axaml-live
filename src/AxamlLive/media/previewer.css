@@ -293,6 +293,13 @@ canvas {
 .xaml-error.show {
     display: block;
 }
+/* with a line number: a click goes to it in the editor */
+.xaml-error.has-line {
+    cursor: pointer;
+}
+.xaml-error.has-line:hover {
+    text-decoration: underline;
+}
 
 /* select mode: the control under the pointer, and the one that was clicked */
 .highlight {
@@ -321,6 +328,34 @@ canvas {
     top: 0;
 }
 .highlight.label-right span {
+    left: auto;
+    right: -1px;
+}
+
+/* the element at the editor's cursor: a dashed outline, so it is not taken for the select mode's box */
+.cursor-highlight {
+    display: none;
+    position: absolute;
+    box-sizing: border-box;
+    pointer-events: none;
+    border: 1px dashed var(--vscode-focusBorder);
+}
+.cursor-highlight span {
+    position: absolute;
+    left: -1px;
+    bottom: 100%;
+    padding: 0 4px;
+    font-size: 10px;
+    white-space: nowrap;
+    color: var(--vscode-focusBorder);
+    background: var(--vscode-editor-background);
+    opacity: 0.9;
+}
+.cursor-highlight.label-inside span {
+    bottom: auto;
+    top: 0;
+}
+.cursor-highlight.label-right span {
     left: auto;
     right: -1px;
 }

@@ -133,7 +133,7 @@ public sealed class XamlAnalyzer {
         }
 
         var m = BindingRegex.Match(a.Value);
-        if (!m.Success || HasBindingSource(a.Value)) {
+        if (!m.Success || HasBindingSource(a.Value) || IsReflectionBinding(el, a.Value)) {
             return;
         }
 
@@ -197,7 +197,7 @@ public sealed class XamlAnalyzer {
                 }
 
                 var m = BindingRegex.Match(a.Value);
-                if (!m.Success || HasBindingSource(a.Value) || DataTypeOf(el) is not { } dataType) {
+                if (!m.Success || HasBindingSource(a.Value) || IsReflectionBinding(el, a.Value) || DataTypeOf(el) is not { } dataType) {
                     continue;
                 }
 
@@ -273,6 +273,25 @@ public sealed class XamlAnalyzer {
             }
         }
         return -1;
+    }
+
+    /// <summary>
+    /// {Binding} where x:CompileBindings="False" is in scope (the nearest one wins) is a reflection binding: it is resolved
+    /// at run time against whatever the data context is, so x:DataType says nothing about it. {CompiledBinding} and
+    /// x:Bind stay compiled.
+    /// </summary>
+    static bool IsReflectionBinding(XamlElement el, string value) {
+        if (!Regex.IsMatch(value, @"^\{\s*Binding\b")) {
+            return false;
+        }
+
+        for (var e = el; e != null; e = e.Parent) {
+            var compile = e.Attributes.FirstOrDefault(a => a.NamespaceUri == XamlDocument.XamlNamespace && a.LocalName == "CompileBindings");
+            if (compile != null) {
+                return string.Equals(compile.Value.Trim(), "False", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        return false;
     }
 
     static bool HasBindingSource(string value) =>

@@ -14,6 +14,8 @@ import { XamlResult, parseXamlError } from "./xamlError";
 import { summarizeCrash } from "./crashInfo";
 import { designTimeConfigProperties } from "./runtimeConfig";
 import { onLines } from "../util/lines";
+import type { TreeNode } from "../xaml/inspect";
+import { nativeRuntimesCache, removeShadowDir } from "./nativeRuntimes";
 
 /** Lines the designer hook writes to stdout: the control under the mouse in select mode. */
 const inspectPrefix = "AXAML_LIVE ";
@@ -33,9 +35,12 @@ export interface InspectedElement {
 }
 
 export interface InspectMessage {
-    kind: "ready" | "hover" | "select" | "error";
+    kind: "ready" | "hover" | "select" | "error" | "tree";
     path?: InspectedElement[];
     message?: string;
+    /** tree: the request it answers, and the design window's logical tree (none when there is no window yet). */
+    id?: string;
+    root?: TreeNode;
 }
 
 /** Environment that loads the select-mode helper into the designer process (.NET startup hook). */
@@ -188,8 +193,9 @@ export class PreviewSession implements vscode.Disposable {
         ];
 
         logger.info(`Starting previewer for ${p.name}: dotnet ${args.join(" ")}`);
-        const proc = spawn("dotnet", args, { env: designerHookEnv(), cwd: this._shadowDir ?? outputDir });
+        const proc = spawn("dotnet", args, { env: designerHookEnv(), cwd: this._shadowDir ?? outputDir, stdio: "pipe" });
         this._process = proc;
+        proc.stdin?.on("error", (e) => logger.debug(`Previewer stdin: ${e.message}`)); // the process ended
 
         const collect = (line: string) => {
             // app output written without a newline can come first on the same line
@@ -226,6 +232,17 @@ export class PreviewSession implements vscode.Disposable {
     private onInspectLine(json: string) {
         try {
             const msg = JSON.parse(json) as InspectMessage;
+            if (msg.kind === "tree") {
+                const pending = msg.id !== undefined ? this._treeRequests.get(msg.id) : undefined;
+                if (pending) {
+                    this._treeRequests.delete(msg.id!);
+                    pending(msg.message ? undefined : msg.root);
+                }
+                return;
+            }
+            if (msg.kind === "ready") {
+                this._hookReady = true;
+            }
             if (msg.kind !== "hover") {
                 logger.appendLine(`[previewer] ${inspectPrefix}${json}`);
             }
@@ -233,6 +250,34 @@ export class PreviewSession implements vscode.Disposable {
         } catch {
             logger.appendLine(`[previewer] unreadable: ${json}`);
         }
+    }
+
+    private readonly _treeRequests = new Map<string, (root: TreeNode | undefined) => void>();
+    /** The designer hook is loaded and reads requests (not with the hook turned off or unsupported runtimes). */
+    private _hookReady = false;
+    private _treeIds = 0;
+
+    /**
+     * The design window's logical tree with the bounds of each control, from the designer hook (requests go to the
+     * designer's standard input). Undefined without the hook, before the designer is ready, or when it does not answer.
+     */
+    public requestTree(timeoutMs = 3000): Promise<TreeNode | undefined> {
+        const stdin = this._process?.stdin;
+        if (!stdin || stdin.destroyed || this._disposed || !this._hookReady) {
+            return Promise.resolve(undefined);
+        }
+        const id = String(++this._treeIds);
+        return new Promise((resolve) => {
+            const timer = setTimeout(() => {
+                this._treeRequests.delete(id);
+                resolve(undefined);
+            }, timeoutMs);
+            this._treeRequests.set(id, (root) => {
+                clearTimeout(timer);
+                resolve(root);
+            });
+            stdin.write(`tree ${id}\n`);
+        });
     }
 
     public updateXaml(file: sm.File, text: string) {
@@ -417,7 +462,7 @@ export class PreviewSession implements vscode.Disposable {
                 const dst = path.join(dir, entry.name);
                 if (entry.isDirectory() && entry.name === "runtimes") {
                     // link to an immutable cache of this platform's native files: never the project's bin (no locks)
-                    const cache = await nativeRuntimesCache(src);
+                    const cache = await nativeRuntimesCache(src, (m) => logger.info(m));
                     await fs.symlink(cache, dst, process.platform === "win32" ? "junction" : "dir");
                 } else {
                     await fs.copy(src, dst, { dereference: true });
@@ -426,7 +471,7 @@ export class PreviewSession implements vscode.Disposable {
             return dir;
         } catch (e) {
             logger.warn(`Shadow copy failed, previewing from the build output directly: ${e}`);
-            await fs.remove(dir).catch(() => undefined);
+            await removeShadowDir(dir).catch(() => undefined); // never a plain recursive delete: it holds the runtimes link
             return undefined;
         }
     }
@@ -454,6 +499,8 @@ export class PreviewSession implements vscode.Disposable {
         } else {
             removeShadow();
         }
+        this._treeRequests.forEach((resolve) => resolve(undefined));
+        this._treeRequests.clear();
         this._onDidChangeState.dispose();
         this._onInspect.dispose();
         this._onXamlResult.dispose();
@@ -484,85 +531,6 @@ async function enableDesignTimeFeatures(runtimeConfigPath: string) {
     }
 }
 
-/** Runtime identifiers whose `runtimes/<rid>` folders the current machine can load, most specific first. */
-export function platformRids(platform = process.platform, arch = process.arch): string[] {
-    const a = arch === "ia32" ? "x86" : arch;
-    switch (platform) {
-        case "win32":
-            return [`win-${a}`, "win"];
-        case "darwin":
-            return [`osx-${a}`, "osx", "unix"];
-        default:
-            return [`linux-${a}`, "linux", "unix"];
-    }
-}
-
-/**
- * Copies this platform's `runtimes/<rid>` folders once into a cache keyed by their content (names, sizes,
- * timestamps) and returns it. The cache is never written by builds, so the previewer can keep native libraries
- * loaded while `dotnet build` updates the project's bin (a link to bin/runtimes locked them). Old caches are
- * removed after a week; they may be in use by previewers of other VS Code windows.
- */
-async function nativeRuntimesCache(runtimesDir: string): Promise<string> {
-    const rids = platformRids().filter((rid) => fs.existsSync(path.join(runtimesDir, rid)));
-    const listing: string[] = [];
-    for (const rid of rids) {
-        const walkDir = async (dir: string) => {
-            for (const e of await fs.readdir(dir, { withFileTypes: true })) {
-                const p = path.join(dir, e.name);
-                if (e.isDirectory()) {
-                    await walkDir(p);
-                } else {
-                    const st = await fs.stat(p);
-                    listing.push(`${path.relative(runtimesDir, p)}|${st.size}|${st.mtimeMs}`);
-                }
-            }
-        };
-        await walkDir(path.join(runtimesDir, rid));
-    }
-    const hash = crypto.createHash("sha1").update(listing.sort().join("\n")).digest("hex").substring(0, 16);
-    const root = path.join(os.tmpdir(), "avalonia-previewer", "runtimes");
-    const cache = path.join(root, hash);
-    if (!(await fs.pathExists(cache))) {
-        const tmp = `${cache}.${process.pid}.${Date.now()}`;
-        for (const rid of rids) {
-            await fs.copy(path.join(runtimesDir, rid), path.join(tmp, rid));
-        }
-        await fs.ensureDir(tmp);
-        try {
-            await fs.rename(tmp, cache);
-        } catch {
-            await fs.remove(tmp).catch(() => undefined); // another window created it meanwhile
-        }
-        logger.info(`Cached native runtimes (${rids.join(", ")}) for the previewer.`);
-    }
-    // best effort cleanup of caches unused for a week
-    for (const name of await fs.readdir(root).catch(() => [] as string[])) {
-        const p = path.join(root, name);
-        const st = await fs.stat(p).catch(() => undefined);
-        if (p !== cache && st && Date.now() - st.mtimeMs > 7 * 24 * 3600 * 1000) {
-            await fs.remove(p).catch(() => undefined);
-        }
-    }
-    await fs.utimes(cache, new Date(), new Date()).catch(() => undefined);
-    return cache;
-}
-
-/** Removes a shadow dir. The `runtimes` link is unlinked first so its target is never touched. */
-async function removeShadowDir(dir: string) {
-    const link = path.join(dir, "runtimes");
-    try {
-        const st = await fs.lstat(link);
-        if (st.isSymbolicLink()) {
-            await fs.unlink(link);
-        }
-    } catch {
-        /* not present */
-    }
-    await fs.remove(dir);
-}
-
-/** Holds the process id of the extension host that created a shadow copy. */
 const ownerFile = ".axaml-live-owner";
 
 /**

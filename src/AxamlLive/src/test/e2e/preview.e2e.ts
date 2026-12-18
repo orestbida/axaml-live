@@ -209,6 +209,117 @@ suite("Avalonia previewer (e2e)", () => {
         }
     });
 
+    test("the element at the editor's cursor is outlined in the preview", async () => {
+        await showMain();
+        const file = path.join(path.dirname(mainWindow), "E2eCursor.axaml");
+        const xaml =
+            `<UserControl xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Width="300" Height="200">\n` +
+            `  <StackPanel Margin="10" Spacing="10">\n` +
+            `    <TextBlock Text="Title" Height="20" />\n` +
+            `    <Button x:Name="FirstButton" Content="First" Width="200" Height="30" />\n` +
+            `    <Border Height="60" Background="Gray">\n` +
+            `      <Button Content="Inner" Width="100" Height="30" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="5" />\n` +
+            `    </Border>\n` +
+            `    <TextBlock Text="hidden" IsVisible="False" />\n` +
+            `  </StackPanel>\n` +
+            `</UserControl>`;
+        fs.writeFileSync(file, xaml);
+        type Rect = { label: string; x: number; y: number; width: number; height: number };
+        const cursor = (s: any) => s.cursorHighlight as Rect | undefined;
+        const near = (a: number, b: number) => Math.abs(a - b) <= 1;
+        const editor = async () => vscode.window.visibleTextEditors.find((e) => samePathLike(e.document.uri.fsPath, file))!;
+        const moveTo = async (line: number, character: number) => {
+            const ed = await editor();
+            ed.selection = new vscode.Selection(line, character, line, character);
+        };
+        /** Moves the cursor and waits until the preview shows the outline (or none) for it, drawn by the webview. */
+        const outlineAt = async (line: number, character: number, expected: ((r: Rect) => boolean) | undefined, what: string) => {
+            await moveTo(line, character);
+            const s = await waitFor(
+                `outline: ${what}`,
+                (s: any) =>
+                    expected ? !!cursor(s) && expected(cursor(s)!) && !!s.cursorHighlightShown : !cursor(s) && !s.cursorHighlightShown,
+                15000
+            );
+            console.log(
+                `[e2e] cursor ${line}:${character} -> ${JSON.stringify(cursor(s))} shown ${JSON.stringify((s as any).cursorHighlightShown)}`
+            );
+            return s as any;
+        };
+        try {
+            const before = await state();
+            await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(file), vscode.ViewColumn.One);
+            await waitFor(
+                "cursor view",
+                (s) => sizeIs(s, 300, 200) && (s.xamlResults ?? 0) > (before.xamlResults ?? 0) && noXamlError(s),
+                30000
+            );
+            await waitFor("designer hook ready", (s: any) => !!s.lastInspect, 30000);
+
+            // the first button: 10 px margin, 20 px title, 10 px spacing
+            let s = await outlineAt(3, 8, (r) => r.label === "Button FirstButton", "first button");
+            const first = cursor(s)!;
+            assert.ok(near(first.x, 10) && near(first.y, 40) && near(first.width, 200) && near(first.height, 30), JSON.stringify(first));
+            // drawn at the preview's zoom
+            const zoom = s.preview.zoom;
+            const shown = s.cursorHighlightShown;
+            assert.ok(near(shown.left, 10 * zoom) && near(shown.top, 40 * zoom) && near(shown.width, 200 * zoom), JSON.stringify(shown));
+            assert.strictEqual(shown.label, "Button FirstButton");
+            await checkpoint("cursor-highlight-first-button");
+
+            // inside the border: its own bounds, not the border's
+            s = await outlineAt(5, 10, (r) => r.label === "Button" && near(r.y, 85), "inner button");
+            assert.ok(near(cursor(s)!.x, 15) && near(cursor(s)!.width, 100), JSON.stringify(cursor(s)));
+            // on the Border's closing tag: the border
+            await outlineAt(6, 6, (r) => r.label === "Border" && near(r.y, 80) && near(r.height, 60), "border");
+            // a hidden control and the root element: nothing
+            await outlineAt(7, 8, undefined, "hidden text");
+            await outlineAt(0, 3, undefined, "root element");
+
+            // an unsaved edit moves the button: the outline follows the new layout
+            const ed = await editor();
+            const results = (await state()).xamlResults ?? 0;
+            await ed.edit((e) => e.insert(new vscode.Position(3, 0), `    <TextBlock Text="new" Height="50" />\n`));
+            await waitFor("edit previewed", (s) => (s.xamlResults ?? 0) > results && noXamlError(s), 30000);
+            await outlineAt(4, 8, (r) => r.label === "Button FirstButton" && near(r.y, 100), "first button after the edit");
+
+            // a XAML error: the preview shows the old text, offsets would point at other elements
+            const broken = (await state()).xamlResults ?? 0;
+            await ed.edit((e) => e.insert(new vscode.Position(4, 4), `<Bogus `));
+            await waitFor("error reported", (s) => (s.xamlResults ?? 0) > broken && !noXamlError(s), 30000);
+            await outlineAt(4, 20, undefined, "no outline while the XAML has an error");
+            await vscode.commands.executeCommand("undo");
+            await waitFor("fixed again", (s) => noXamlError(s) && (s.xamlResults ?? 0) > broken + 0, 30000);
+            await outlineAt(4, 8, (r) => r.label === "Button FirstButton", "outline back");
+
+            // the dark theme wraps the content in elements that are not in the file
+            const light = (await state()).xamlResults ?? 0;
+            await previewCommand({ type: "setTheme", value: "Dark" });
+            await waitFor("dark preview", (s) => (s.xamlResults ?? 0) > light && noXamlError(s), 30000);
+            await outlineAt(6, 10, (r) => r.label === "Button" && near(r.y, 145), "inner button, dark theme");
+
+            // off by setting
+            await vscode.workspace
+                .getConfiguration("axamlLive.previewer")
+                .update("highlightEditorSelection", false, vscode.ConfigurationTarget.Global);
+            await outlineAt(4, 8, undefined, "setting off");
+            await vscode.workspace
+                .getConfiguration("axamlLive.previewer")
+                .update("highlightEditorSelection", undefined, vscode.ConfigurationTarget.Global);
+            await outlineAt(4, 9, (r) => r.label === "Button FirstButton", "setting on again");
+        } finally {
+            await vscode.workspace
+                .getConfiguration("axamlLive.previewer")
+                .update("highlightEditorSelection", undefined, vscode.ConfigurationTarget.Global);
+            await previewCommand({ type: "setTheme", value: "Default" });
+            await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(file), vscode.ViewColumn.One);
+            await vscode.commands.executeCommand("workbench.action.revertAndCloseActiveEditor");
+            fs.rmSync(file, { force: true });
+            await showMain();
+            await waitFor("main window again", (s) => !!s.file && samePathLike(s.file, mainWindow) && !sizeIs(s, 300, 200), 30000);
+        }
+    });
+
     test("frames are rendered by the extension (own previewer renderer)", async () => {
         const s = await waitFor("a frame", (s) => !!s.preview?.frame, 30000);
         const { w, h } = designSize();
@@ -304,7 +415,11 @@ suite("Avalonia previewer (e2e)", () => {
             await sleep(1500);
             const after = await state();
             assert.strictEqual(after.sessionState, "ready", "the designer keeps running after text input");
-            assert.strictEqual(after.sessionsStarted, s0.sessionsStarted, "text input must not restart the designer");
+            assert.strictEqual(
+                after.sessionsStarted,
+                s0.sessionsStarted,
+                `text input must not restart the designer: ${JSON.stringify({ crash: (after as any).lastCrash, trace: (after as any).trace, session: (after as any).sessionTrace })}`
+            );
             assert.strictEqual(after.crashes ?? 0, s0.crashes ?? 0, "no designer crash");
         } finally {
             await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(file), vscode.ViewColumn.One);

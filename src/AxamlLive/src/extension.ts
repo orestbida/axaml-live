@@ -69,6 +69,8 @@ export async function activate(context: vscode.ExtensionContext) {
     projectWatcher.onDidCreate(reparse);
     projectWatcher.onDidDelete(reparse);
     context.subscriptions.push(projectWatcher);
+    // a folder added to or removed from a multi-root workspace adds or removes its projects
+    context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => buildSolutionModel().catch((e) => logger.error(`${e}`))));
 
     // .xaml files of Avalonia projects (older projects, the Avalonia repository) get the AXAML language: preview,
     // language server, formatter. Only files the solution lists as AvaloniaXaml, so WPF/MAUI .xaml stay untouched.
