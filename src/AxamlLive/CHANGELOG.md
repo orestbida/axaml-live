@@ -2,7 +2,7 @@
 
 All notable changes to AXAML Live are documented in this file.
 
-## [Unreleased]
+## [0.5.0] - 19 December 2026
 
 - Native preview window: the view in a real Avalonia window next to VS Code, rendered by the app's own platform
   (GPU), with animations and transitions at full frame rate. Window button in the preview toolbar, or **Open preview
