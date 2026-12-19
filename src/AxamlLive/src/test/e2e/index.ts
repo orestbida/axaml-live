@@ -9,10 +9,16 @@ export function run(): Promise<void> {
         ui: "tdd",
         color: true,
         timeout: 300000,
-        bail: suite === "preview" || suite === "multiRoot",
+        bail: suite === "preview" || suite === "multiRoot" || suite === "native",
         grep: e2eSetting("E2E_GREP"),
     });
-    const files: Record<string, string> = { allFiles: "allFiles.e2e.js", screenshot: "screenshot.e2e.js", multiRoot: "multiRoot.e2e.js" };
+    const files: Record<string, string> = {
+        allFiles: "allFiles.e2e.js",
+        screenshot: "screenshot.e2e.js",
+        multiRoot: "multiRoot.e2e.js",
+        native: "native.e2e.js",
+        perf: "perf.e2e.js",
+    };
     mocha.addFile(path.resolve(__dirname, files[suite] ?? "preview.e2e.js"));
     return new Promise((resolve, reject) =>
         mocha.run((failures) => (failures ? reject(new Error(`${failures} e2e tests failed`)) : resolve()))

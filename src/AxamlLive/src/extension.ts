@@ -36,6 +36,11 @@ export async function activate(context: vscode.ExtensionContext) {
         controller.show(active.uri);
     }
     context.subscriptions.push(vscode.commands.registerCommand("axamlLive.debug.previewCommand", (msg) => controller?.onPanelMessage(msg)));
+    context.subscriptions.push(
+        vscode.commands.registerCommand("axamlLive.openNativeWindow", async (uri?: vscode.Uri) => {
+            await controller?.toggleNativeWindow(true, uri);
+        })
+    );
 
     if (!vscode.workspace.workspaceFolders) {
         return;

@@ -1,6 +1,6 @@
 import * as assert from "assert";
 import { BSON } from "bson";
-import { Messages, MessageReader, InputModifier, mapKey } from "../../services/messageParser";
+import { Messages, MessageReader, InputModifier, guidToBytes, mapKey } from "../../services/messageParser";
 import { averageLuminance, changedRect, cropRows, FrameRateLimiter, sampleAlpha, tightPixels } from "../../services/frameStats";
 import { designTimeConfigProperties } from "../../services/runtimeConfig";
 
@@ -54,6 +54,30 @@ suite("preview protocol messages", () => {
         assert.strictEqual(msgs[0].body.X, 10.5);
         assert.deepStrictEqual(msgs[0].body.Modifiers, [2]);
         assert.strictEqual(msgs[3].body.Key, 44);
+    });
+
+    test("the sequence id of a frame is read from its first bytes, before the pixels arrive", () => {
+        // as the designer sends it: SequenceId (int64) is the first field, then megabytes of pixels
+        // eslint-disable-next-line @typescript-eslint/naming-convention -- designer protocol fields
+        const fields = { SequenceId: BSON.Long.fromNumber(4242), Format: 1, Data: new BSON.Binary(Buffer.alloc(100000)), Width: 10 };
+        const body = BSON.serialize(fields);
+        const length = Buffer.alloc(4);
+        length.writeUInt32LE(body.length, 0);
+        const message = Buffer.concat([length, guidToBytes(Messages.frame), body]);
+        const reader = new MessageReader();
+        assert.strictEqual(reader.push(message.subarray(0, 30)).length, 0);
+        assert.strictEqual(reader.partialFrameSequence(), undefined, "too few bytes yet");
+        assert.strictEqual(reader.push(message.subarray(30, 65536)).length, 0);
+        assert.strictEqual(reader.partialFrameSequence(), 4242);
+        const done = reader.push(message.subarray(65536));
+        assert.strictEqual(done.length, 1);
+        assert.strictEqual(Number(done[0].body.SequenceId), 4242);
+        assert.strictEqual(reader.partialFrameSequence(), undefined, "nothing partial left");
+
+        // another message type is not taken for a frame
+        const other = Messages.frameReceivedMessage(7);
+        reader.push(other.subarray(0, other.length - 1));
+        assert.strictEqual(reader.partialFrameSequence(), undefined);
     });
 
     test("frames split across TCP chunks are reassembled", () => {
@@ -133,6 +157,19 @@ suite("frame stats", () => {
         assert.strictEqual(limiter.delay(1030), 70);
         assert.strictEqual(limiter.delay(1250), 0);
         assert.strictEqual(new FrameRateLimiter(0).delay(5), 0, "0 = unlimited");
+    });
+
+    test("a frame that is almost due is acknowledged at once (the designer would miss its next tick)", () => {
+        const limiter = new FrameRateLimiter(60);
+        let now = 1000;
+        assert.strictEqual(limiter.delay(now), 0);
+        // the designer's timer: frames 16 ms apart, a little under the 16.7 ms of 60 fps
+        for (let i = 0; i < 20; i++) {
+            now += 16;
+            assert.strictEqual(limiter.delay(now), 0, `frame ${i}`);
+        }
+        // much too early: still held back
+        assert.ok(limiter.delay(now + 5) > 0);
     });
 });
 

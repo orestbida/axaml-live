@@ -23,6 +23,7 @@ import {
 } from "../xaml/designTransforms";
 import { Size, clampCustomSize, formFactors, resolveFormFactor } from "../xaml/formFactors";
 import { TreeNode, ViewSource, controlAtOffset, findElementAcrossViews } from "../xaml/inspect";
+import { NativePreview } from "./nativePreview";
 import { onLines } from "../util/lines";
 import { PreviewRequest, RequestLoop, mergePreviewRequests } from "./requestLoop";
 
@@ -116,13 +117,16 @@ export class PreviewController implements vscode.Disposable {
         this._inputEnabled = config.get<boolean>("enableInput", true);
         this._disposables.push(
             this._diagnostics,
+            vscode.window.onDidChangeWindowState(() => this._native?.setTopmost(this.nativeOnTop)),
+            // the native toolbar follows VS Code's light or dark theme
+            vscode.window.onDidChangeActiveColorTheme(() => this._native?.setOptions(this.panelOptions)),
             vscode.window.onDidChangeActiveTextEditor((e) => {
                 if (e && isAvaloniaFile(e.document)) {
                     // select mode opened a nested view's file: the preview stays on the view being inspected
                     if (this._revealing && samePath(e.document.uri.fsPath, this._revealing)) {
                         return;
                     }
-                    if (this._panel) {
+                    if (this.previewing) {
                         this.setFile(e.document.uri);
                     } else if (this.config.get<boolean>("autoOpen", false)) {
                         this.show(e.document.uri);
@@ -153,8 +157,15 @@ export class PreviewController implements vscode.Disposable {
                 if (e.affectsConfiguration("axamlLive.previewer.fpsLimit")) {
                     this._session?.setFpsLimit(this.frameRate);
                 }
-                if (e.affectsConfiguration("axamlLive.previewer.maxRenderScale")) {
-                    this._panel?.setOptions(this.panelOptions);
+                if (
+                    e.affectsConfiguration("axamlLive.previewer.maxRenderScale") ||
+                    e.affectsConfiguration("axamlLive.previewer.fpsLimit") ||
+                    e.affectsConfiguration("axamlLive.previewer.syncToDisplay")
+                ) {
+                    this.pushOptions();
+                }
+                if (e.affectsConfiguration("axamlLive.previewer.nativeWindowOnTop")) {
+                    this._native?.setTopmost(this.nativeOnTop);
                 }
                 if (e.affectsConfiguration("axamlLive.previewer.highlightEditorSelection")) {
                     this.scheduleCursorHighlight(0);
@@ -208,7 +219,160 @@ export class PreviewController implements vscode.Disposable {
             customWidth: this._customSize?.width,
             customHeight: this._customSize?.height,
             rulers: this._rulers,
+            native: this._nativeOn,
+            fps: this.fpsLimit,
+            syncToDisplay: this.config.get<boolean>("syncToDisplay", true),
         };
+    }
+
+    /** The settings to both toolbars: the panel's, and the native window's (they share them). */
+    private pushOptions() {
+        const options = this.panelOptions;
+        this._panel?.setOptions(options);
+        this._native?.setOptions(options);
+    }
+
+    /** The native preview window is wanted (toolbar toggle / command); it follows the designer session. */
+    private _nativeOn = false;
+    private _native: NativePreview | undefined;
+    /** The last build of a project failed: its errors stay in the panel until a build succeeds. */
+    private _buildFailure: { project: string; message: string; details?: string } | undefined;
+    /** An update with an automatic design data context, for the native window once the designer accepted it. */
+    private _nativePending: { session: PreviewSession; file: Parameters<NativePreview["update"]>[0]; text: string } | undefined;
+
+    /** Opens or closes the native preview window (the view in a real Avalonia window next to VS Code). */
+    /**
+     * Moves the preview into the native window (the panel in VS Code closes: the editor keeps its space; the previewer
+     * keeps running for the window) or back into a panel.
+     */
+    public async toggleNativeWindow(on = !this._nativeOn, uri?: vscode.Uri) {
+        if (on && vscode.env.remoteName) {
+            vscode.window.showInformationMessage(
+                "The native preview window is not available in remote sessions: it would open on the remote machine."
+            );
+            return;
+        }
+        if (on === this._nativeOn && !uri) {
+            return;
+        }
+        if (on) {
+            uri ??= this._file ?? vscode.window.activeTextEditor?.document.uri;
+            if (!uri) {
+                vscode.window.showInformationMessage("Open an .axaml file to preview it.");
+                return;
+            }
+        }
+        this._nativeOn = on;
+        this.pushOptions();
+        if (!on) {
+            this._native?.setVisible(false); // hidden, ready to show again at once
+            if (!this._panel && this._file) {
+                await this.show(this._file); // the preview back in VS Code
+            }
+            this._session?.setPaused(false); // after the panel exists: it gets the newest frame
+            return;
+        }
+        // the native window shows the view: the previewer renders nothing for VS Code meanwhile
+        this._session?.setPaused(true);
+        // from now on the window's host starts with each previewer, ahead of time
+        void this._context.globalState.update(nativeUsedKey, true);
+        this.closePanelKeepingPreview();
+        if (!this._file || !samePath(this._file.fsPath, uri!.fsPath)) {
+            await this.setFile(uri!);
+        }
+        this.syncNative();
+    }
+
+    /** Closes the panel; the previewer goes on (for the native window). */
+    private closePanelKeepingPreview() {
+        const panel = this._panel;
+        this._panel = undefined;
+        panel?.dispose();
+    }
+
+    /** The preview is open: in a panel, or in the native window. */
+    private get previewing(): boolean {
+        return !!this._panel || this._nativeOn;
+    }
+
+    /**
+     * The native window stays above VS Code while VS Code has the focus (a maximized editor would cover it), and not
+     * above other apps: switching to another app lets it cover the window.
+     */
+    private get nativeOnTop(): boolean {
+        return this.config.get<boolean>("nativeWindowOnTop", true) && vscode.window.state.focused;
+    }
+
+    private stopNative() {
+        this._native?.dispose();
+        this._native = undefined;
+    }
+
+    /**
+     * Starts the native window for the current session (a new session, after a build or restart, starts a new one)
+     * and shows what the designer was last given.
+     */
+    private syncNative() {
+        const session = this._session;
+        const last = this._lastPushed;
+        // started ahead (hidden) once the native window was used, so that opening it is at once
+        const wanted = this._nativeOn || this._context.globalState.get<boolean>(nativeUsedKey, false);
+        if (!wanted || !session || session.state !== "ready" || vscode.env.remoteName) {
+            return;
+        }
+        if (this._native?.session !== session) {
+            this.stopNative();
+            const native = new NativePreview(session, this._context.extensionPath, this.nativeOnTop);
+            if (!native.start()) {
+                vscode.window.showWarningMessage("The native preview window could not be started; see the AXAML Live output.");
+                this._nativeOn = false;
+                this.pushOptions();
+                return;
+            }
+            native.setOptions(this.panelOptions);
+            native.onInspect((msg) => void this.onInspect(msg));
+            native.onLayout(() => {
+                // the native window's elements moved (another size, a new view): the cursor highlight follows
+                this._cursorHighlight = undefined;
+                this.scheduleCursorHighlight(0);
+            });
+            native.onCommand((msg) => {
+                if (this._native !== native) {
+                    return;
+                }
+                if (msg.type === "toggleNative") {
+                    void this.toggleNativeWindow(false);
+                } else {
+                    // the window's toolbar: the same handling (and settings) as the panel's
+                    this.onPanelMessage(msg);
+                }
+            });
+            native.onDidHide(() => {
+                // closed by the user: that is closing the preview (the panel is closed while the window is open)
+                if (this._native === native && this._nativeOn) {
+                    if (this._panel) {
+                        void this.toggleNativeWindow(false);
+                    } else {
+                        this.closePreview();
+                    }
+                }
+            });
+            native.onDidClose(() => {
+                if (this._native === native) {
+                    // the host ended (a crash): the preview comes back in VS Code
+                    this._native = undefined;
+                    native.dispose();
+                    if (this._nativeOn) {
+                        void this.toggleNativeWindow(false);
+                    }
+                }
+            });
+            this._native = native;
+            if (last?.session === session && this._target?.file) {
+                native.update(this._target.file, last.text);
+            }
+        }
+        this._native?.setVisible(this._nativeOn);
     }
 
     /** Shows the preview panel for the given file. */
@@ -218,10 +382,21 @@ export class PreviewController implements vscode.Disposable {
             vscode.window.showInformationMessage("Open an .axaml file to preview it.");
             return;
         }
+        if (this._nativeOn) {
+            // the preview is in the native window: it shows this file
+            await this.setFile(uri);
+            return;
+        }
         if (!this._panel) {
             const column = vscode.window.activeTextEditor ? vscode.ViewColumn.Beside : vscode.ViewColumn.Active;
-            this._panel = new WebPreviewerPanel(this._context.extensionUri, column, this.panelOptions);
-            this._panel.onDidDispose(() => this.onPanelClosed());
+            const panel = new WebPreviewerPanel(this._context.extensionUri, column, this.panelOptions);
+            this._panel = panel;
+            panel.onDidDispose(() => {
+                // closed by the user (not for the native window)
+                if (this._panel === panel) {
+                    this.onPanelClosed();
+                }
+            });
             this._panel.onMessage((msg) => this.onPanelMessage(msg));
             this._panel.onDidChangeVisibility(() => this._session?.setFpsLimit(this.frameRate));
         } else {
@@ -281,14 +456,27 @@ export class PreviewController implements vscode.Disposable {
                     this.optionsChanged();
                 }
                 break;
+            case "tick":
+                this._session?.tick(Number(msg.ms));
+                break;
+            case "designerStats":
+                this._session?.requestStats();
+                break;
+            case "resetTiming":
+                this._panel?.resetTiming();
+                Object.values(this._session?.timing ?? {}).forEach((t) => t.reset());
+                break;
+            case "toggleNative":
+                void this.toggleNativeWindow();
+                break;
             case "setRulers":
                 this._rulers = !!msg.on;
                 void this._context.globalState.update(rulersKey, this._rulers);
-                this._panel?.setOptions(this.panelOptions);
+                this.pushOptions();
                 break;
             case "setInput":
                 this._inputEnabled = !!msg.enabled;
-                this._panel?.setOptions(this.panelOptions);
+                this.pushOptions();
                 break;
             case "input":
                 this.forwardInput(msg);
@@ -296,6 +484,10 @@ export class PreviewController implements vscode.Disposable {
             case "testDrag":
                 // end-to-end tests only (axamlLive.debug.previewCommand): the webview drags a resize handle
                 this._panel?.testDrag(String(msg.edge), Number(msg.dx) || 0, Number(msg.dy) || 0);
+                break;
+            case "testNative":
+                // end-to-end tests only: a click or choice in the native window's toolbar
+                this._native?.test(String(msg.name), msg.tag === undefined ? undefined : String(msg.tag));
                 break;
         }
     }
@@ -322,6 +514,7 @@ export class PreviewController implements vscode.Disposable {
             if (
                 this._session !== session ||
                 !session ||
+                this._nativeOn || // paused for the native window: nothing is painted here, as asked
                 session.state !== "ready" ||
                 !this._file ||
                 !samePath(this._file.fsPath, file.fsPath)
@@ -361,7 +554,7 @@ export class PreviewController implements vscode.Disposable {
 
     /** Toolbar changes in quick succession result in one XAML update (each update opens a new design window). */
     private optionsChanged() {
-        this._panel?.setOptions(this.panelOptions);
+        this.pushOptions();
         clearTimeout(this._optionsTimer);
         this._optionsTimer = setTimeout(() => this.contentChanged(), 50);
     }
@@ -374,7 +567,14 @@ export class PreviewController implements vscode.Disposable {
         clearTimeout(this._watchdog);
         const resultAtPush = this._lastXaml;
         this._watchdog = setTimeout(() => {
-            if (this._frames === framesAtPush && this._lastXaml === resultAtPush && this._session?.state === "ready" && retry) {
+            // paused for the native window: no frames is expected
+            if (
+                this._frames === framesAtPush &&
+                this._lastXaml === resultAtPush &&
+                this._session?.state === "ready" &&
+                retry &&
+                !this._nativeOn
+            ) {
                 logger.debug("No frame after XAML update, sending it again.");
                 void this.request({ force: true, noRetry: true });
             }
@@ -455,9 +655,15 @@ export class PreviewController implements vscode.Disposable {
     }
 
     private onPanelClosed() {
+        this.closePreview();
+    }
+
+    /** Closing the preview (its panel, or the native window when the panel is closed) stops the previewer. */
+    private closePreview() {
         // closing the preview stops the previewer process (AvaloniaPro #188)
         this._panel = undefined;
         this._file = undefined;
+        this._nativeOn = false;
         this.stopSession();
         this._diagnostics.clear();
     }
@@ -499,19 +705,21 @@ export class PreviewController implements vscode.Disposable {
 
     private async runRequest(r: PreviewRequest) {
         let built: boolean | undefined;
+        this.trace(`run ${Object.keys(r).join(",")}`);
         try {
             built = await this.reconcile(r);
         } catch (e) {
             logger.error(`Preview update failed: ${e}`);
         } finally {
             r.build?.done.forEach((d) => d(!!built));
+            this.trace("run done");
         }
     }
 
     /** One run: makes the previewer show the current file. Returns whether a requested build succeeded. */
     private async reconcile(r: PreviewRequest): Promise<boolean | undefined> {
         const file = this._file;
-        if (!file || !this._panel) {
+        if (!file || !this.previewing) {
             return r.build ? this.buildNow(r.build.project) : undefined;
         }
         if (r.reparse) {
@@ -635,7 +843,13 @@ export class PreviewController implements vscode.Disposable {
 
         const problem = canStartPreviewer(project);
         if (problem) {
-            this._panel?.setState({ status: "error", message: problem, canBuild: true });
+            const failure = this._buildFailure;
+            if (failure && samePath(failure.project, project.path)) {
+                // "missing assembly" because the build failed: its errors say why
+                this.showError(failure.message, failure.details, true);
+            } else {
+                this._panel?.setState({ status: "error", message: problem, canBuild: true });
+            }
             return false;
         }
 
@@ -646,6 +860,7 @@ export class PreviewController implements vscode.Disposable {
         this._panel?.setState({ status: "starting", message: `Starting previewer for ${project.name}…` });
         const session = new PreviewSession(project, this.frameRate, this._view?.renderScale ?? 1);
         this._session = session;
+        session.setPaused(this._nativeOn);
         this.watchOutput(project);
 
         session.onFrame((f) => this._session === session && this.onFrame(f));
@@ -656,6 +871,7 @@ export class PreviewController implements vscode.Disposable {
             }
             if (state === "ready") {
                 wasReady = true;
+                setTimeout(() => this.syncNative(), 0); // after the first update was sent
                 // frames travel through the extension host, so this also works remotely (SSH, WSL, Codespaces)
                 this._panel?.setState({ status: "ready", message: `${project.name} · ${path.basename(this._file?.fsPath ?? "")}` });
             } else if (state === "exited") {
@@ -699,6 +915,7 @@ export class PreviewController implements vscode.Disposable {
     }
 
     private stopSession() {
+        this.stopNative(); // before the session: it runs from the session's shadow copy
         this._tree = undefined;
         this.setCursorHighlight(undefined);
         this._session?.dispose();
@@ -771,6 +988,12 @@ export class PreviewController implements vscode.Disposable {
         this.trace(`update ${path.basename(file.fsPath)}${this._pushedDesignDataContext ? " +designDC" : ""}`);
         this._framesAtPush = this._frames;
         session.updateXaml(details, text);
+        // the automatic design data context is a guess: the native window gets it only once the designer took it (when
+        // it fails, the update without it follows)
+        this._nativePending = this._pushedDesignDataContext ? { session, file: details, text } : undefined;
+        if (!this._nativePending && this._native?.session === session) {
+            this._native.update(details, text);
+        }
         this.armWatchdog(this._frames, retryIfStuck);
     }
 
@@ -778,6 +1001,11 @@ export class PreviewController implements vscode.Disposable {
         const error = r.message ?? r.error;
         this.trace(`result ${error ? "error: " + error.split("\n")[0].slice(0, 80) : "ok"}`);
         const file = this._file;
+        const nativePending = this._nativePending;
+        this._nativePending = undefined;
+        if (!error && nativePending && this._native?.session === nativePending.session) {
+            this._native.update(nativePending.file, nativePending.text);
+        }
         if (file && error && this._pushedDesignDataContext) {
             // the x:DataType could not be constructed at design time: preview without it
             logger.info(`Preview without automatic design data context for ${path.basename(file.fsPath)}: ${error.split("\n")[0]}`);
@@ -949,11 +1177,13 @@ export class PreviewController implements vscode.Disposable {
         }
         if (!result.ok) {
             const msg = `Build failed for ${project.name}.`;
+            this._buildFailure = { project: project.path, message: msg, details: result.errors || result.tail };
             this.showError(msg, result.errors || result.tail, true);
             vscode.window.showErrorMessage(msg, "Show Log").then((r) => r && logger.show(true));
             return false;
         }
 
+        this._buildFailure = undefined;
         // re-parse: designer host path / output paths are only known after restore + build
         const model = await sln.buildSolutionModel().catch((e) => {
             this.showError("Failed to analyze the solution.", `${e}`);
@@ -981,12 +1211,12 @@ export class PreviewController implements vscode.Disposable {
     }
 
     private scheduleRestart() {
-        if (this._building || !this._panel) {
+        if (this._building || !this.previewing) {
             return;
         }
         clearTimeout(this._restartTimer);
         this._restartTimer = setTimeout(() => {
-            if (this._building || !this._panel || !this._file) {
+            if (this._building || !this.previewing || !this._file) {
                 return;
             }
             logger.info("Build output changed, restarting previewer.");
@@ -1031,6 +1261,7 @@ export class PreviewController implements vscode.Disposable {
         const found = findElementAcrossViews({ file: file.fsPath, text }, msg.path, this._wrapperDepth, (t) => this.viewSource(t));
         if (!found) {
             this._panel?.setHighlight(undefined);
+            this._native?.highlight("hover", undefined);
             return;
         }
         const el = found.element;
@@ -1041,6 +1272,16 @@ export class PreviewController implements vscode.Disposable {
         this._lastHighlight = label;
         if (step.width !== undefined && step.height !== undefined) {
             this._panel?.setHighlight({
+                x: step.x ?? 0,
+                y: step.y ?? 0,
+                width: step.width,
+                height: step.height,
+                label,
+                selected: msg.kind === "select",
+            });
+        }
+        if (step.width !== undefined && step.height !== undefined) {
+            this._native?.highlight("hover", {
                 x: step.x ?? 0,
                 y: step.y ?? 0,
                 width: step.width,
@@ -1082,7 +1323,8 @@ export class PreviewController implements vscode.Disposable {
     private _cursorTimer: NodeJS.Timeout | undefined;
     private _cursorRuns = 0;
     /** The design window's tree for the last update (layout does not change without one, except animations). */
-    private _tree: { session: PreviewSession; results: number; root: TreeNode } | undefined;
+    /** From the designer, or from the native window while it shows the view (its own layout: zoomed, resized). */
+    private _tree: { source: object; version: string; root: TreeNode } | undefined;
     private _cursorHighlight: { label: string; x: number; y: number; width: number; height: number } | undefined;
     /** What the webview draws for it (CSS pixels), as it reports it. */
     private _cursorHighlightShown: unknown;
@@ -1096,6 +1338,7 @@ export class PreviewController implements vscode.Disposable {
         if (JSON.stringify(h) !== JSON.stringify(this._cursorHighlight)) {
             this._cursorHighlight = h;
             this._panel?.setCursorHighlight(h);
+            this._native?.highlight("cursor", h);
         }
     }
 
@@ -1115,7 +1358,7 @@ export class PreviewController implements vscode.Disposable {
                 : vscode.window.visibleTextEditors.find((e) => samePath(e.document.uri.fsPath, file.fsPath)));
         if (
             !this.config.get<boolean>("highlightEditorSelection", true) ||
-            !this._panel ||
+            !this.previewing ||
             !session ||
             session.state !== "ready" ||
             !inspected ||
@@ -1128,16 +1371,19 @@ export class PreviewController implements vscode.Disposable {
             this.setCursorHighlight(undefined);
             return;
         }
-        let root = this._tree?.session === session && this._tree.results === this._xamlResults ? this._tree.root : undefined;
+        const native = this._nativeOn && this._native?.session === session ? this._native : undefined;
+        const source = native ?? session;
+        const version = native ? `${this._xamlResults}/${native.layouts}` : `${this._xamlResults}`;
+        let root = this._tree?.source === source && this._tree.version === version ? this._tree.root : undefined;
         if (!root) {
             const results = this._xamlResults;
-            root = await session.requestTree();
+            root = await source.requestTree();
             if (run !== this._cursorRuns) {
                 return; // a newer cursor move or update meanwhile
             }
             // a tree of a window that is not laid out yet (no size) is asked for again next time
             if (root && (root.width ?? 0) > 0 && this._session === session && results === this._xamlResults) {
-                this._tree = { session, results, root };
+                this._tree = { source, version, root };
             }
         }
         const found = root && controlAtOffset(inspected.text, root, this._wrapperDepth, editor.document.offsetAt(editor.selection.active));
@@ -1221,6 +1467,13 @@ export class PreviewController implements vscode.Disposable {
             stalls: this._stalls,
             framesDrawn: this._panel?.framesDrawn ?? 0,
             sent: this._panel ? { ...this._panel.sent } : undefined,
+            present: this._panel?.presentStats,
+            designerStats: this._session?.designerStats,
+            earlyAcks: this._session?.earlyAcks,
+            ticks: this._session?.ticks,
+            timing: this._panel
+                ? Object.fromEntries(Object.entries({ ...this._session?.timing, ...this._panel.timing }).map(([k, t]) => [k, t.summary()]))
+                : undefined,
             trace: [...this._trace],
             sessionTrace: [...(this._session?.trace ?? [])],
             lastCrash: this._lastCrash,
@@ -1228,6 +1481,17 @@ export class PreviewController implements vscode.Disposable {
             building: !!this._building,
             builds: this._builds,
             solutionParses: sln.parseCount(),
+            native: this._nativeOn
+                ? {
+                      running: !!this._native,
+                      pid: this._native?.pid,
+                      results: this._native?.results ?? 0,
+                      lastResult: this._native?.lastResult,
+                      lastLayout: this._native?.lastLayout,
+                  }
+                : undefined,
+            // the window's host, also while it is hidden (started ahead, or closed)
+            nativeHost: this._native ? { pid: this._native.pid, visible: this._native.visible } : undefined,
             panelVisible: this._panel?.visible,
             panelColumn: this._panel?.viewColumn,
             solutionProjects: sln.getSolutionModel()?.projects.map((p) => p.name),
@@ -1268,6 +1532,8 @@ export class PreviewController implements vscode.Disposable {
 
 const customSizeKey = "axamlLive.previewer.customSize";
 const rulersKey = "axamlLive.previewer.rulers";
+/** The native window was used: its host starts with each previewer (hidden), so that it opens at once. */
+const nativeUsedKey = "axamlLive.nativeWindowUsed";
 
 /** Frames per second while the preview tab is hidden. */
 const hiddenFrameRate = 2;

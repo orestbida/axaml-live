@@ -85,6 +85,12 @@
         "icon": "$(open-preview)"
       },
       {
+        "command": "axamlLive.openNativeWindow",
+        "title": "Open preview in a native window",
+        "category": "AXAML Live",
+        "icon": "$(window)"
+      },
+      {
         "command": "axamlLive.restartPreviewer",
         "title": "Restart previewer",
         "category": "AXAML Live",
@@ -161,6 +167,10 @@
       "commandPalette": [
         {
           "command": "axamlLive.showPreviewToSide",
+          "when": "resourceLangId == AXAML"
+        },
+        {
+          "command": "axamlLive.openNativeWindow",
           "when": "resourceLangId == AXAML"
         },
         {
@@ -306,6 +316,11 @@
             "minimum": 0,
             "description": "Maximum frames per second of the previewer (animations). 0 = unlimited. Lower values reduce CPU usage."
           },
+          "axamlLive.previewer.syncToDisplay": {
+            "type": "boolean",
+            "default": true,
+            "description": "Render animation frames in step with the display's refreshes, for even motion. Off: the designer renders on its own timer."
+          },
           "axamlLive.previewer.maxRenderScale": {
             "type": "number",
             "default": 3,
@@ -317,6 +332,11 @@
             "type": "boolean",
             "default": false,
             "description": "Open the previewer automatically when an .axaml file is opened."
+          },
+          "axamlLive.previewer.nativeWindowOnTop": {
+            "type": "boolean",
+            "default": true,
+            "description": "Keep the native preview window above VS Code while VS Code has the focus (other apps can still cover it)."
           },
           "axamlLive.previewer.highlightEditorSelection": {
             "type": "boolean",

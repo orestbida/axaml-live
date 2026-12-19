@@ -53,6 +53,11 @@ export class FrameFlow<F extends { sequenceId: number }> {
     private _lastAccepted: number | undefined;
     private _ackCancelled = false;
     private _disposed = false;
+    /** A frame acknowledged from its first bytes (early()), still arriving. */
+    private _earlyAcked: number | undefined;
+    /** Early acknowledgements whose frame turned out to have another sequence id (should stay 0). */
+    public earlyMismatches = 0;
+    public earlyAcks = 0;
 
     constructor(
         private readonly _out: FlowOutput<F>,
@@ -68,6 +73,31 @@ export class FrameFlow<F extends { sequenceId: number }> {
 
     public setFps(fps: number) {
         this._limiter.setFps(fps);
+    }
+
+    private _paused = false;
+    /** The newest frame that arrived while paused: shown and acknowledged on resume. */
+    private _parked: F | undefined;
+
+    /**
+     * Paused: frames are not acknowledged, so the designer renders no more (the native window shows the view). It still
+     * answers updates, and the first frame of each new window is kept for when the preview resumes.
+     */
+    public setPaused(paused: boolean) {
+        if (this._paused === paused) {
+            return;
+        }
+        this._paused = paused;
+        this._out.log(paused ? "paused" : "resumed");
+        if (!paused) {
+            const parked = this._parked;
+            this._parked = undefined;
+            if (parked) {
+                this.accept(parked);
+            } else if (this._lastAccepted !== undefined && this._pendingUpdates === 0) {
+                this.ack(this._lastAccepted); // the designer waits for this one
+            }
+        }
     }
 
     /**
@@ -106,8 +136,36 @@ export class FrameFlow<F extends { sequenceId: number }> {
         queued();
     }
 
+    /**
+     * A frame started arriving (its sequence id is the first field, ahead of megabytes of pixels). The designer renders
+     * its next frame only once this one is acknowledged, so acknowledging now lets it render while the rest of this
+     * one is still on its way: with large frames, waiting for the whole frame made the designer miss its next render
+     * tick every few frames (frames 16 or 33 ms apart: uneven motion). Only when the whole frame would be acknowledged
+     * at once anyway: no update in flight (an acknowledgement that reaches a new window blocks it) and not held back
+     * by the frame rate limit.
+     */
+    public early(sequenceId: number) {
+        if (
+            this._disposed ||
+            this._paused ||
+            this._pendingUpdates > 0 ||
+            this._held ||
+            this._firstFrameTimer !== undefined ||
+            this._earlyAcked !== undefined ||
+            !this._limiter.due(this._clock.now())
+        ) {
+            return;
+        }
+        this._limiter.delay(this._clock.now()); // counts as this frame's acknowledgement for the limit
+        this._earlyAcked = sequenceId;
+        this.earlyAcks++;
+        this.ack(sequenceId);
+    }
+
     /** An UpdateXaml message was sent: the designer will open a new window. */
     public updateSent() {
+        this._earlyAcked = undefined; // its frame belongs to the window being replaced
+        this._parked = undefined; // so does a parked frame
         this._sentAt = this._clock.now();
         if (this._ackTimers.size) {
             this._ackCancelled = true;
@@ -154,6 +212,19 @@ export class FrameFlow<F extends { sequenceId: number }> {
 
     /** A frame arrived. `drawable`: it has pixels (an empty frame is acknowledged but not shown). */
     public frame(frame: F, drawable: boolean) {
+        const early = this._earlyAcked;
+        this._earlyAcked = undefined;
+        if (early !== undefined && this._pendingUpdates === 0) {
+            if (early === frame.sequenceId) {
+                // acknowledged when it started arriving
+                this._lastAccepted = frame.sequenceId;
+                if (drawable) {
+                    this._out.show(frame);
+                }
+                return;
+            }
+            this.earlyMismatches++;
+        }
         if (this._pendingUpdates > 0) {
             this._out.log(`hold #${frame.sequenceId}${this._held ? ` (replaces #${this._held.sequenceId})` : ""}`);
             this._held = frame;
@@ -183,6 +254,10 @@ export class FrameFlow<F extends { sequenceId: number }> {
     }
 
     private accept(frame: F) {
+        if (this._paused) {
+            this._parked = frame;
+            return;
+        }
         this._lastAccepted = frame.sequenceId;
         // acknowledged before it is shown, so the designer renders while this frame travels to the webview; delaying
         // the acknowledgement caps the frame rate

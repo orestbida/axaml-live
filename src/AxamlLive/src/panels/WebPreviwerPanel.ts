@@ -6,7 +6,7 @@ import { formFactorLabel, formFactors } from "../xaml/formFactors";
 import * as zlib from "zlib";
 import { promisify } from "util";
 import * as fs from "fs";
-import { changedRect, cropRows, tightPixels } from "../services/frameStats";
+import { TimingStats, changedRect, cropRows, tightPixels } from "../services/frameStats";
 
 export type PanelStatus = "idle" | "starting" | "building" | "ready" | "error";
 
@@ -32,6 +32,12 @@ export interface PanelOptions {
     customWidth?: number;
     customHeight?: number;
     rulers: boolean;
+    /** The native preview window is open. */
+    native?: boolean;
+    /** Frames per second at most (0: no limit); with syncToDisplay, the refreshes that drive the designer. */
+    fps?: number;
+    /** The display's refreshes drive the designer's frames ("tick" messages). */
+    syncToDisplay?: boolean;
 }
 
 export interface CursorHighlight {
@@ -118,8 +124,10 @@ export class WebPreviewerPanel implements vscode.Disposable {
                     this._shown = undefined;
                     this.sent.refused++;
                     this._frameWaiting = true; // sent as a full frame right after the pending frameDrawn
+                } else if (msg?.type === "presentStats") {
+                    this.presentStats = msg;
                 } else if (msg?.type === "frameDrawn") {
-                    this.onFrameDrawn();
+                    this.onFrameDrawn(msg);
                 } else if (typeof msg?.type === "string") {
                     this._onMessage.fire(msg);
                 }
@@ -172,6 +180,10 @@ export class WebPreviewerPanel implements vscode.Disposable {
     public showFrame(frame: FrameMessage) {
         this._lastFrame = frame;
         const now = Date.now();
+        if (this._lastArrival) {
+            this.timing.arrival.add(now - this._lastArrival);
+        }
+        this._lastArrival = now;
         while (this._inFlight.length && now - this._inFlight[0] > 1000) {
             this._inFlight.shift();
         }
@@ -191,6 +203,15 @@ export class WebPreviewerPanel implements vscode.Disposable {
      * also deflated: rendered UI compresses very well and this keeps large previews smooth.
      */
     private postFrame(frame: FrameMessage) {
+        const t0 = performance.now();
+        try {
+            this.postFrameNow(frame);
+        } finally {
+            this.timing.post.add(performance.now() - t0);
+        }
+    }
+
+    private postFrameNow(frame: FrameMessage) {
         this._frameWaiting = false;
         const { width, height, scale } = frame;
         const data = tightPixels(frame);
@@ -248,7 +269,42 @@ export class WebPreviewerPanel implements vscode.Disposable {
     /** Transfer statistics (debug state). */
     public readonly sent = { full: 0, patches: 0, bytes: 0, encodeMs: 0, refused: 0 };
 
-    private onFrameDrawn() {
+    /**
+     * Where the time goes, for diagnostics and the performance tests: arrival = between frames from the designer,
+     * post = diff and post one frame (extension host), draw = the webview's drawing, drawn = between frames the
+     * webview drew (what the user sees: even intervals are smooth).
+     */
+    public readonly timing = { arrival: new TimingStats(), post: new TimingStats(), draw: new TimingStats(), drawn: new TimingStats() };
+    private _lastArrival = 0;
+    private _lastDrawnAt = 0;
+
+    /** Display refreshes while frames were coming, and how many frames each showed (see previewer.js). */
+    public presentStats:
+        | {
+              refreshes: number;
+              one: number;
+              none: number;
+              several: number;
+              holds: number[];
+          }
+        | undefined;
+
+    public resetTiming() {
+        Object.values(this.timing).forEach((t) => t.reset());
+        this._lastArrival = 0;
+        this._lastDrawnAt = 0;
+    }
+
+    private onFrameDrawn(msg: { ms?: number; at?: number }) {
+        if (typeof msg.ms === "number") {
+            this.timing.draw.add(msg.ms);
+        }
+        if (typeof msg.at === "number") {
+            if (this._lastDrawnAt && msg.at > this._lastDrawnAt) {
+                this.timing.drawn.add(msg.at - this._lastDrawnAt);
+            }
+            this._lastDrawnAt = msg.at;
+        }
         this.framesDrawn++;
         this._inFlight.shift();
         if (this._frameWaiting && this._lastFrame) {
@@ -364,6 +420,7 @@ export class WebPreviewerPanel implements vscode.Disposable {
         </div>
         <span class="sep"></span>
         <div class="group">
+            <button id="native" class="action codicon codicon-window" title="Open in a native window: the view in a real Avalonia window next to VS Code (native animations)" aria-pressed="false"></button>
             <button id="restart" class="action codicon codicon-debug-restart" title="Restart the previewer"></button>
             <button id="build" class="action codicon codicon-tools" title="Build the project and reload the preview"></button>
             <button id="log" class="action codicon codicon-output" title="Show the Avalonia output log"></button>
@@ -384,6 +441,7 @@ export class WebPreviewerPanel implements vscode.Disposable {
                 <div class="resize-handle handle-se" data-edge="se" title="Drag to change the size"></div>
             </div>
             <div id="overlay" class="overlay"><div id="overlayText"></div><pre id="overlayDetails" style="display:none"></pre><button id="overlayBuild" style="display:none">Build project</button></div>
+            <div id="nativeNote" class="overlay native-note"><div>Previewing in the native window. Edits show there.</div><button id="nativeShowHere">Show here</button></div>
         </div>
     </div>
     <div id="xamlError" class="xaml-error"></div>

@@ -15,6 +15,10 @@ const reportFile = e2eSetting("E2E_REPORT");
 const pauseMs = Number(e2eSetting("E2E_PAUSE_MS") ?? 1500);
 const include = e2eSetting("E2E_INCLUDE"); // regex on the workspace-relative path (forward slashes)
 const screenshotAll = e2eSetting("E2E_SCREENSHOT_ALL") === "1";
+/** E2E_NATIVE=1: the native preview window follows too; a file it cannot show while the preview can is a failure. */
+const native = e2eSetting("E2E_NATIVE") === "1";
+/** E2E_SMOOTH_MS: how long to measure the frames of views that keep rendering (animations); 0 = not measured. */
+const smoothMs = Number(e2eSetting("E2E_SMOOTH_MS") ?? 0);
 const extensions = (e2eSetting("E2E_EXT") ?? ".axaml").split(",").map((e) => e.trim().toLowerCase()); // e.g. ".axaml,.xaml"
 
 const state = async () => (await vscode.commands.executeCommand<any>("axamlLive.debug.state"))!;
@@ -24,6 +28,7 @@ async function waitFor(what: string, pred: (s: any) => boolean, timeout: number)
     const end = Date.now() + timeout;
     let s = await state();
     let exitedSince: number | undefined;
+    let errorSince: number | undefined;
     while (!pred(s)) {
         if (Date.now() > end) {
             throw new Error(`Timed out waiting for: ${what}`);
@@ -32,6 +37,12 @@ async function waitFor(what: string, pred: (s: any) => boolean, timeout: number)
         exitedSince = s.sessionState === "exited" ? (exitedSince ?? Date.now()) : undefined;
         if (exitedSince && Date.now() - exitedSince > 5000) {
             throw new Error(`Previewer stopped: ${s.lastCrash ?? s.panelState?.message}`);
+        }
+        // the project cannot be previewed (a failed build, no BuildAvaloniaApp): no result will come
+        // (for a while: "missing assembly" shows just before the automatic build starts)
+        errorSince = s.panelState?.status === "error" && !s.building ? (errorSince ?? Date.now()) : undefined;
+        if (errorSince && Date.now() - errorSince > 3000) {
+            throw new Error(`Previewer error: ${s.panelState.message}`);
         }
         await sleep(250);
         s = await state();
@@ -109,7 +120,65 @@ async function inspectPreview(file: string, frame: { logicalWidth: number; logic
     await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(file), vscode.ViewColumn.One);
 }
 
+/** The native window got this file too: its answer, and whether it agrees with the preview's. */
+async function checkNative(s: any, before: any, r: FileReport) {
+    if (vscode.env.remoteName) {
+        r.native = (await state()).native ? "open in a remote session (should be refused)" : "not available remotely (expected)";
+        if ((await state()).native) {
+            r.ok = false;
+        }
+        return;
+    }
+    let n: any;
+    try {
+        n = (
+            await waitFor(
+                "native window result",
+                (x) => !!x.native?.running && x.native.results > (before.native?.pid === x.native.pid ? before.native.results : 0),
+                60000
+            )
+        ).native;
+    } catch {
+        n = (await state()).native;
+        r.native = `no answer (${JSON.stringify(n)})`;
+        r.ok = false;
+        return;
+    }
+    const previewOk = !(s.lastXaml?.error || s.lastXaml?.message);
+    const nativeError: string | undefined = n.lastResult?.error;
+    r.native = nativeError ? `error: ${nativeError.split("\n")[0]}` : "OK";
+    if (previewOk && nativeError) {
+        r.ok = false; // the preview shows it, the native window does not
+    }
+}
+
+/** Frames of a view that keeps rendering: rate, how evenly they are shown, the longest gap. */
+async function measureSmoothness(r: FileReport) {
+    const s0 = await state();
+    await sleep(smoothMs);
+    const s1 = await state();
+    const frames = s1.framesDrawn - s0.framesDrawn;
+    if (frames < (smoothMs / 1000) * 10) {
+        return; // a still view
+    }
+    await previewCommand({ type: "resetTiming" });
+    const p0 = (await state()).present;
+    await sleep(smoothMs);
+    const s = await state();
+    const holds: number[] = (s.present?.holds ?? []).map((n: number, i: number) => n - (p0?.holds?.[i] ?? 0));
+    const held = holds.reduce((a, b) => a + b, 0);
+    const mode = holds.indexOf(Math.max(...holds));
+    r.smooth = {
+        fps: Math.round((s.timing.drawn.count / (smoothMs / 1000)) * 10) / 10,
+        even: held ? Math.round((holds[mode] / held) * 1000) / 10 : 0,
+        maxGapMs: s.timing.drawn.max,
+        skipped: (s.present?.several ?? 0) - (p0?.several ?? 0),
+    };
+}
+
 interface FileReport {
+    native?: string;
+    smooth?: { fps: number; even: number; maxGapMs: number; skipped: number };
     inspected?: string[];
     nestedSelect?: string;
     file: string;
@@ -145,6 +214,8 @@ suite("All AXAML files (read-only)", () => {
                     (r.language && r.language !== "AXAML" ? ` [language ${r.language}]` : "") +
                     (r.previewError ? ` | preview: ${r.previewError}` : "") +
                     (r.crash ? ` | ${r.crash}` : "") +
+                    (r.native ? ` | native: ${r.native}` : "") +
+                    (r.smooth ? ` | animated: ${r.smooth.fps} fps, ${r.smooth.even}% even, longest ${r.smooth.maxGapMs} ms` : "") +
                     (r.diagnostics.length ? ` | diagnostics: ${r.diagnostics.join(" ; ")}` : "")
             );
             if (r.inspected) {
@@ -168,6 +239,9 @@ suite("All AXAML files (read-only)", () => {
             const before = await state();
             if (first) {
                 await vscode.commands.executeCommand("axamlLive.showPreviewToSide", doc.uri);
+                if (native) {
+                    await vscode.commands.executeCommand("axamlLive.openNativeWindow", doc.uri);
+                }
                 first = false;
             }
             const s = await waitFor(
@@ -202,6 +276,12 @@ suite("All AXAML files (read-only)", () => {
                 named.ok = false;
             }
             r.blank = !!frame && (frame.logicalWidth < 2 || frame.logicalHeight < 2);
+            if (native) {
+                await checkNative(s, before, r);
+            }
+            if (smoothMs > 0 && frame && !r.blank) {
+                await measureSmoothness(r);
+            }
             if (inspect && frame && !r.blank) {
                 await inspectPreview(file, frame, r);
             }

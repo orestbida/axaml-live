@@ -9,6 +9,7 @@ import { ChildProcess, spawn } from "child_process";
 import * as sm from "../models/solutionModel";
 import { Messages, MessageReader } from "./messageParser";
 import { FrameFlow } from "./frameFlow";
+import { TimingStats } from "./frameStats";
 import { AppConstants, logger, samePath } from "../util/Utilities";
 import { XamlResult, parseXamlError } from "./xamlError";
 import { summarizeCrash } from "./crashInfo";
@@ -35,7 +36,7 @@ export interface InspectedElement {
 }
 
 export interface InspectMessage {
-    kind: "ready" | "hover" | "select" | "error" | "tree";
+    kind: "ready" | "hover" | "select" | "error" | "tree" | "stats";
     path?: InspectedElement[];
     message?: string;
     /** tree: the request it answers, and the design window's logical tree (none when there is no window yet). */
@@ -51,7 +52,11 @@ function designerHookEnv(): NodeJS.ProcessEnv {
         return process.env;
     }
     const existing = process.env.DOTNET_STARTUP_HOOKS;
-    return { ...process.env, AXAML_LIVE_DESIGNER_HOOK: "1", DOTNET_STARTUP_HOOKS: existing ? existing + path.delimiter + hook : hook };
+    return {
+        ...process.env,
+        AXAML_LIVE_DESIGNER_HOOK: "1",
+        DOTNET_STARTUP_HOOKS: existing ? existing + path.delimiter + hook : hook,
+    };
 }
 
 export { XamlResult } from "./xamlError";
@@ -114,7 +119,53 @@ export class PreviewSession implements vscode.Disposable {
 
     public setFpsLimit(fps: number) {
         this._fps = fps;
-        this._flow?.setFps(fps);
+        this._flow?.setFps(this._ticksOn ? 0 : fps);
+    }
+
+    private _ticksOn = false;
+    private _ticksOff: NodeJS.Timeout | undefined;
+    /** Display refreshes that drove the designer (tests). */
+    public ticks = 0;
+
+    /**
+     * A display refresh of the preview: the designer renders its next frame, `ms` of animation time after the last. The
+     * designer's own timer drifts against the display (a beat of skipped and doubled frames); this one cannot. When the
+     * refreshes stop (the panel is hidden, or nothing moves), the designer goes back to its own timer.
+     */
+    public tick(ms: number) {
+        const stdin = this._process?.stdin;
+        if (!stdin || stdin.destroyed || this._disposed || !this._hookReady || !(ms > 0 && ms < 1000)) {
+            return;
+        }
+        if (!this._ticksOn) {
+            this._ticksOn = true;
+            stdin.write("ticks on\n");
+            this._flow?.setFps(0); // the refreshes set the pace
+        }
+        this.ticks++;
+        stdin.write(`tick ${ms.toFixed(3)}\n`);
+        clearTimeout(this._ticksOff);
+        this._ticksOff = setTimeout(() => this.stopTicks(), 250);
+    }
+
+    private stopTicks() {
+        clearTimeout(this._ticksOff);
+        if (!this._ticksOn) {
+            return;
+        }
+        this._ticksOn = false;
+        const stdin = this._process?.stdin;
+        if (stdin && !stdin.destroyed) {
+            stdin.write("ticks off\n");
+        }
+        this._flow?.setFps(this._fps);
+    }
+
+    private _paused = false;
+    /** No frames while paused (the native window shows the view); updates and their results go on. */
+    public setPaused(paused: boolean) {
+        this._paused = paused;
+        this._flow?.setPaused(paused);
     }
 
     /** Render scaling (DPI / 96): zooming in renders more pixels instead of stretching the image. */
@@ -243,6 +294,10 @@ export class PreviewSession implements vscode.Disposable {
             if (msg.kind === "ready") {
                 this._hookReady = true;
             }
+            if (msg.kind === "stats") {
+                this.designerStats = msg;
+                return;
+            }
             if (msg.kind !== "hover") {
                 logger.appendLine(`[previewer] ${inspectPrefix}${json}`);
             }
@@ -261,6 +316,21 @@ export class PreviewSession implements vscode.Disposable {
      * The design window's logical tree with the bounds of each control, from the designer hook (requests go to the
      * designer's standard input). Undefined without the hook, before the designer is ready, or when it does not answer.
      */
+    /** Frames acknowledged from their first bytes, and how many of those had another sequence id (should be 0). */
+    public get earlyAcks() {
+        return this._flow ? { acks: this._flow.earlyAcks, mismatches: this._flow.earlyMismatches } : undefined;
+    }
+
+    /** The designer's garbage collections and allocations, as last reported (requestStats). */
+    public designerStats: unknown;
+
+    public requestStats() {
+        const stdin = this._process?.stdin;
+        if (stdin && !stdin.destroyed && this._hookReady) {
+            stdin.write("stats\n");
+        }
+    }
+
     public requestTree(timeoutMs = 3000): Promise<TreeNode | undefined> {
         const stdin = this._process?.stdin;
         if (!stdin || stdin.destroyed || this._disposed || !this._hookReady) {
@@ -301,6 +371,13 @@ export class PreviewSession implements vscode.Disposable {
 
     /** Flow-control events (frames held/dropped, acknowledgements), for diagnostics. */
     public readonly trace: string[] = [];
+
+    /**
+     * Per frame: designer = acknowledgement sent until the next message starts arriving (the designer waits for its
+     * render tick, renders and serializes), transfer = until the whole frame is here, parse = splitting and decoding.
+     */
+    public readonly timing = { designer: new TimingStats(), transfer: new TimingStats(), parse: new TimingStats() };
+    private _ackAt = 0;
     private _traceStart = Date.now();
     private log(event: string) {
         this.trace.push(`${Date.now() - this._traceStart}ms ${event}`);
@@ -310,7 +387,12 @@ export class PreviewSession implements vscode.Disposable {
     }
 
     /** Maps an assembly from the project output to its shadow copy. */
-    private mapAssembly(assemblyPath: string): string {
+    /** The folder the designer runs from: the shadow copy of the output, or the output itself. */
+    public get outputDirectory(): string | undefined {
+        return this._process ? (this._shadowDir ?? path.dirname(this.project.targetPath)) : undefined;
+    }
+
+    public mapAssembly(assemblyPath: string): string {
         if (this._shadowDir) {
             const candidate = path.join(this._shadowDir, path.basename(assemblyPath));
             if (!fs.existsSync(candidate) && fs.existsSync(assemblyPath)) {
@@ -341,22 +423,52 @@ export class PreviewSession implements vscode.Disposable {
             this._socket.destroy();
         }
         this._socket = socket;
+        // acknowledgements are tiny and the designer waits for each one before it renders: send them at once
+        socket.setNoDelay(true);
         const reader = new MessageReader();
         // flow control state belongs to the connection: a new one starts clean
         this._flow?.dispose();
         const flow = new FrameFlow<PreviewFrame>(
             {
-                ack: (sequenceId) => !socket.destroyed && socket.write(Messages.frameReceivedMessage(sequenceId)),
+                ack: (sequenceId) => {
+                    this._ackAt = performance.now();
+                    return !socket.destroyed && socket.write(Messages.frameReceivedMessage(sequenceId));
+                },
                 show: (frame) => this._onFrame.fire(frame),
                 log: (event) => this.log(event),
             },
             this._fps
         );
         this._flow = flow;
+        flow.setPaused(this._paused);
 
+        let firstChunkAt = 0;
+        let earlyChecked = false;
         socket.on("data", (chunk) => {
+            const now = performance.now();
+            if (reader.buffered === 0) {
+                firstChunkAt = now; // a new message starts
+                if (this._ackAt) {
+                    this.timing.designer.add(now - this._ackAt);
+                    this._ackAt = 0;
+                }
+            }
             for (const msg of reader.push(chunk)) {
+                if (msg.type === Messages.frame) {
+                    this.timing.transfer.add(now - firstChunkAt);
+                    this.timing.parse.add(performance.now() - now);
+                }
                 this.onMessage(socket, flow, msg.type, msg.body);
+                firstChunkAt = performance.now();
+                earlyChecked = false;
+            }
+            // a frame that started arriving is acknowledged from its first bytes (see FrameFlow.early)
+            if (!earlyChecked && reader.buffered > 0) {
+                const sequenceId = reader.partialFrameSequence();
+                if (sequenceId !== undefined) {
+                    earlyChecked = true;
+                    flow.early(sequenceId);
+                }
             }
         });
         socket.on("error", (e) => logger.warn(`Previewer socket error: ${e.message}`));
@@ -481,6 +593,7 @@ export class PreviewSession implements vscode.Disposable {
             return;
         }
         this._disposed = true;
+        clearTimeout(this._ticksOff);
         this._socket?.destroy();
         this._server?.close();
 

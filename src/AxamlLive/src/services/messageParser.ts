@@ -164,6 +164,11 @@ export class MessageReader {
     private _chunks: Buffer[] = [];
     private _size = 0;
 
+    /** Bytes received that are not a whole message yet. */
+    public get buffered(): number {
+        return this._size;
+    }
+
     public push(chunk: Buffer): IncomingMessage[] {
         this._chunks.push(chunk);
         this._size += chunk.length;
@@ -189,6 +194,52 @@ export class MessageReader {
             }
         }
         return result;
+    }
+
+    /**
+     * The sequence id of a frame message that has started arriving but is not complete yet, read from its first bytes
+     * (SequenceId is the first field of the designer's FrameMessage). Undefined for anything else.
+     */
+    public partialFrameSequence(): number | undefined {
+        const name = "SequenceId";
+        // length, type, BSON length, element type, "SequenceId\0", int64
+        const needed = 20 + 4 + 1 + name.length + 1 + 8;
+        if (this._size < needed) {
+            return undefined;
+        }
+        let head = this._chunks[0];
+        if (head.length < needed) {
+            // the first bytes only (the chunks may hold megabytes)
+            const first: Buffer[] = [];
+            let size = 0;
+            for (const c of this._chunks) {
+                first.push(c.subarray(0, needed - size));
+                size += first[first.length - 1].length;
+                if (size >= needed) {
+                    break;
+                }
+            }
+            head = Buffer.concat(first, size);
+        }
+        if (guidFromBytes(head.subarray(4, 20)) !== Messages.frame) {
+            return undefined;
+        }
+        const element = 24;
+        const at = element + 1;
+        if (head.toString("latin1", at, at + name.length) !== name || head[at + name.length] !== 0) {
+            return undefined;
+        }
+        const value = at + name.length + 1;
+        switch (head[element]) {
+            case 0x12:
+                return Number(head.readBigInt64LE(value));
+            case 0x10:
+                return head.readInt32LE(value);
+            case 0x01:
+                return head.readDoubleLE(value);
+            default:
+                return undefined;
+        }
     }
 
     private join(): Buffer {

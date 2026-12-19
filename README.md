@@ -45,6 +45,13 @@ asked once which one to use (**AXAML Live: Select solution** changes it).
   editor, also inside views the file uses (the element is selected in that view's file). Esc ends select mode.
 - The other way round: the element at the editor's cursor is outlined (dashed) in the preview. Turn it off with
   `axamlLive.previewer.highlightEditorSelection`.
+- Native window (window button in the toolbar, or **Open preview in a native window**): the view runs in a real
+  Avalonia window next to VS Code, rendered by your app's own platform (GPU), so animations and transitions play at
+  full frame rate. It has the preview's toolbar and features (zoom, theme, size, input, rulers, select an element,
+  the editor cursor's outline), with settings shared with VS Code; the view sits on a designer canvas, with handles
+  to resize it. The panel in VS Code closes while the window is open. It follows edits and the file you preview, and stays above
+  VS Code while VS Code has the focus (`axamlLive.previewer.nativeWindowOnTop`). The preview in VS Code pauses while it
+  is open. Local sessions only.
 - Zoom with -/+ or Ctrl+Wheel, or use Fit All and Fit Width. The preview is rendered at the zoomed size.
 - Theme: the app theme, Light or Dark.
 - Sizes: the view's design size, Desktop (1920x1080), Phone (390x844) and Tablet (768x1024); landscape with
@@ -111,6 +118,8 @@ asked once which one to use (**AXAML Live: Select solution** changes it).
 | `axamlLive.previewer.buildIfNeeded` | `true` | build automatically when there is no build output |
 | `axamlLive.previewer.hostProject` | `""` | the app project that hosts the preview |
 | `axamlLive.previewer.highlightEditorSelection` | `true` | outline the element at the editor's cursor in the preview |
+| `axamlLive.previewer.syncToDisplay` | `true` | render animation frames in step with the display's refreshes, for even motion |
+| `axamlLive.previewer.nativeWindowOnTop` | `true` | keep the native preview window above VS Code while VS Code has the focus |
 | `axamlLive.previewer.syncWithLaunchConfig` | `false` | use the project started by launch.json |
 | `axamlLive.build.useInstalledSdk` | `false` | when global.json asks for a .NET SDK that is not installed, build with the installed one |
 | `axamlLive.showStyleAdornments` | `true` | show style badges |
@@ -119,7 +128,7 @@ asked once which one to use (**AXAML Live: Select solution** changes it).
 
 ## Commands
 
-**Show preview**, **Run Project** (play button in the editor title bar: builds and starts the app), **Restart
+**Show preview**, **Open preview in a native window**, **Run Project** (play button in the editor title bar: builds and starts the app), **Restart
 previewer**, **Build project and reload preview**, **Run / Debug Project**,
 **Show Code-behind**, **Show ViewModel**, **New Avalonia Item...** (Explorer folder menu), **Create a new Avalonia
 Project**, **Install / Update Avalonia Project Templates**, **Select solution**, **Select previewer host project**.

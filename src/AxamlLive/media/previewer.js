@@ -89,6 +89,8 @@
         };
     }
     $("rulers").onclick = () => send({ type: "setRulers", on: !options.rulers });
+    $("native").onclick = () => send({ type: "toggleNative" });
+    $("nativeShowHere").onclick = () => send({ type: "toggleNative" });
     $("input").onclick = () => send({ type: "setInput", enabled: !options.inputEnabled });
 
     // Toolbar menus drawn by the page instead of native <select> popups: in a webview without focus a native popup
@@ -497,6 +499,116 @@
         return new Uint8Array(await new Response(stream).arrayBuffer());
     }
 
+    // Frames are drawn as soon as they arrive. (Holding them to show them at an even pace on the display's refresh was
+    // measured: designer frames are not rendered at an even pace, so that showed motion up to 15 ms off: stutter.)
+    function drawNow(msg, data) {
+        const ms = applyFrame(msg, data);
+        send({ type: "frameDrawn", ms, at: performance.now() });
+        if (!refreshScheduled) {
+            refreshScheduled = true;
+            requestAnimationFrame(onRefresh);
+        }
+    }
+
+    // While frames come, the display's refreshes drive the designer: one "tick" per frame period (a whole number of
+    // refreshes, at most options.fps), carrying the animation time it moves on by. The designer's own 16 ms timer drifts
+    // against a 60 Hz display, which shows as a beat of skipped and doubled frames.
+    const minSyncedFps = 20;
+    const refreshDeltas = [];
+    let refreshMs = 1000 / 60;
+    let lastRefreshAt = 0;
+    let refreshesSinceTick = 0;
+    function tickOnRefresh(now) {
+        const d = lastRefreshAt ? now - lastRefreshAt : 0;
+        lastRefreshAt = now;
+        if (d <= 0 || d > 250) {
+            refreshesSinceTick = 0;
+            return;
+        }
+        // the refresh interval: the median of the last ones (a missed refresh shows as a double one)
+        refreshDeltas.push(d);
+        if (refreshDeltas.length > 31) {
+            refreshDeltas.shift();
+        }
+        if (refreshDeltas.length >= 5) {
+            refreshMs = [...refreshDeltas].sort((a, b) => a - b)[refreshDeltas.length >> 1];
+        }
+        // a low limit saves CPU and its motion is not smooth anyway: the limiter paces it, not the display
+        if (options.syncToDisplay === false || options.native || (options.fps > 0 && options.fps < minSyncedFps)) {
+            return;
+        }
+        const perTick = options.fps > 0 ? Math.max(1, Math.round(1000 / options.fps / refreshMs)) : 1;
+        refreshesSinceTick += Math.max(1, Math.round(d / refreshMs));
+        if (refreshesSinceTick >= perTick) {
+            const periods = Math.floor(refreshesSinceTick / perTick);
+            refreshesSinceTick -= periods * perTick;
+            send({ type: "tick", ms: periods * perTick * refreshMs });
+        }
+    }
+
+    // display refreshes are counted (performance tests) and drive the designer while frames come
+    let refreshScheduled = false;
+    function onRefresh(now) {
+        refreshScheduled = false;
+        countRefresh();
+        tickOnRefresh(now);
+        if (performance.now() - lastDrawAt < 500) {
+            refreshScheduled = true;
+            requestAnimationFrame(onRefresh);
+        } else {
+            lastRefreshAt = 0; // the designer goes back to its own timer
+        }
+    }
+
+    // presentation statistics (performance tests): per display refresh, how many frames were drawn since the last one
+    // (several = a frame never seen); holds[n]: frames that stayed on screen for n refreshes (even holds = even motion)
+    const present = { refreshes: 0, one: 0, none: 0, several: 0, holds: [0, 0, 0, 0, 0, 0, 0, 0] };
+    let drawsSinceRefresh = 0;
+    let lastDrawAt = 0;
+    let held = 0;
+    function countRefresh() {
+        if (performance.now() - lastDrawAt < 500) {
+            present.refreshes++;
+            if (drawsSinceRefresh > 0) {
+                if (held > 0) {
+                    present.holds[Math.min(held, present.holds.length - 1)]++;
+                }
+                held = 1;
+            } else {
+                held++;
+            }
+            if (drawsSinceRefresh === 0) {
+                present.none++;
+            } else if (drawsSinceRefresh === 1) {
+                present.one++;
+            } else {
+                present.several++;
+            }
+        }
+        drawsSinceRefresh = 0;
+    }
+    setInterval(() => present.refreshes && send({ type: "presentStats", ...present }), 1000);
+
+    /** Draws a frame or patch; returns the time it took (ms). */
+    function applyFrame(msg, data) {
+        const t0 = performance.now();
+        drawsSinceRefresh++;
+        lastDrawAt = t0;
+        if (msg.type === "frame") {
+            drawFrame({ ...msg.frame, data });
+        } else if (frame && canvas.width === msg.frame.canvasWidth && canvas.height === msg.frame.canvasHeight) {
+            const r = msg.frame;
+            ctx.putImageData(
+                new ImageData(new Uint8ClampedArray(data.buffer, data.byteOffset, r.width * r.height * 4), r.width, r.height),
+                r.x,
+                r.y
+            );
+        } else {
+            send({ type: "needFullFrame" });
+        }
+        return performance.now() - t0;
+    }
+
     function drawFrame(f) {
         const sizeChanged = !frame || frame.width !== f.width || frame.height !== f.height || frame.scale !== f.scale;
         frame = { width: f.width, height: f.height, scale: f.scale };
@@ -707,26 +819,11 @@
                 // rectangle and remote sessions deflate the pixels. Applied strictly in order: decoding is asynchronous.
                 frameQueue = frameQueue
                     .then(() => decodePixels(msg.frame))
-                    .then((data) => {
-                        if (msg.type === "frame") {
-                            drawFrame({ ...msg.frame, data });
-                        } else if (frame && canvas.width === msg.frame.canvasWidth && canvas.height === msg.frame.canvasHeight) {
-                            const r = msg.frame;
-                            ctx.putImageData(
-                                new ImageData(
-                                    new Uint8ClampedArray(data.buffer, data.byteOffset, r.width * r.height * 4),
-                                    r.width,
-                                    r.height
-                                ),
-                                r.x,
-                                r.y
-                            );
-                        } else {
-                            send({ type: "needFullFrame" });
-                        }
-                    })
-                    .catch(() => send({ type: "needFullFrame" }))
-                    .then(() => send({ type: "frameDrawn" }));
+                    .then((data) => drawNow(msg, data))
+                    .catch(() => {
+                        send({ type: "needFullFrame" });
+                        send({ type: "frameDrawn" });
+                    });
                 break;
             case "setZoom":
                 setZoom(msg.zoom);
@@ -760,6 +857,19 @@
                 refreshDropdowns();
                 $("input").classList.toggle("checked", options.inputEnabled);
                 $("input").setAttribute("aria-pressed", String(options.inputEnabled));
+                $("native").classList.toggle("checked", !!options.native);
+                // the preview here is paused while the native window shows the view
+                $("nativeNote").classList.toggle("show", !!options.native);
+                // and its toolbar is off: the native window's toolbar has the same settings (its button brings it back)
+                for (const item of document.querySelector(".toolbar").children) {
+                    const off = !!options.native && !item.contains($("native"));
+                    item.inert = off;
+                    item.classList.toggle("native-off", off);
+                }
+                if (options.native) {
+                    closeMenu();
+                }
+                $("native").setAttribute("aria-pressed", String(!!options.native));
                 $("rulers").classList.toggle("checked", !!options.rulers);
                 $("rulers").setAttribute("aria-pressed", String(!!options.rulers));
                 $("stageArea").classList.toggle("rulers", !!options.rulers);

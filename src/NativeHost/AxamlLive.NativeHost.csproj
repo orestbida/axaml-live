@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- started with the previewed app's runtimeconfig and deps (like the Avalonia designer): runs on its .NET 6+
+         runtime and uses its Avalonia, by reflection only, so one build works with every Avalonia version -->
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net6.0</TargetFramework>
+    <RollForward>Major</RollForward>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <RootNamespace>AxamlLive.NativeHost</RootNamespace>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+    <UseAppHost>false</UseAppHost>
+  </PropertyGroup>
+
+</Project>

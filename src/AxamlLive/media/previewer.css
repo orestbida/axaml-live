@@ -107,6 +107,11 @@ button.action:focus-visible {
     outline: 1px solid var(--vscode-focusBorder);
     outline-offset: 1px;
 }
+/* the native window is open: its toolbar is used instead */
+.native-off {
+    opacity: 0.35;
+    pointer-events: none;
+}
 button.action:disabled {
     opacity: 0.4;
     cursor: default;
@@ -266,6 +271,11 @@ canvas {
 }
 .overlay.show {
     display: flex;
+}
+/* opaque: the paused preview behind it would look like a frozen view */
+.native-note {
+    background: var(--vscode-editor-background);
+    color: var(--vscode-descriptionForeground);
 }
 .overlay pre {
     max-width: 90%;

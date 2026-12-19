@@ -61,6 +61,7 @@ jobs:
           dotnet build AvaloniaLSP/AvaloniaLanguageServer/AvaloniaLanguageServer.csproj -c Release --output AxamlLive/avaloniaServer
           dotnet build SolutionParser/SolutionParser.csproj -c Release --output AxamlLive/solutionParserTool
           dotnet build DesignerHook/AxamlLive.DesignerHook.csproj -c Release --output AxamlLive/designerHook
+          dotnet build NativeHost/AxamlLive.NativeHost.csproj -c Release --output AxamlLive/nativeHost
 
       - name: Language server tests
         working-directory: src/AvaloniaLSP

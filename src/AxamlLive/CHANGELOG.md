@@ -2,6 +2,20 @@
 
 All notable changes to AXAML Live are documented in this file.
 
+## [Unreleased]
+
+- Native preview window: the view in a real Avalonia window next to VS Code, rendered by the app's own platform
+  (GPU), with animations and transitions at full frame rate. Window button in the preview toolbar, or **Open preview
+  in a native window**. It has the preview's toolbar and features: zoom, theme, size, input, rulers, select an element
+  (click it to go to its XAML), the outline of the element at the editor's cursor, restart, build and log; settings
+  are shared with VS Code. The view sits on a designer canvas with handles to resize it. While it is open, the
+  preview's panel in VS Code is closed, so the editor keeps its space; the window's toolbar button brings the panel
+  back, and closing the window ends the preview. Once used, the window opens at once: it is prepared, hidden, with
+  each previewer. Its title bar follows VS Code's light or dark theme.
+- Smoother animations in the preview: the display's refreshes drive the designer's frames
+  (`axamlLive.previewer.syncToDisplay`), so motion is even instead of skipping a frame every few hundred milliseconds;
+  frames no longer alternate between 16 and 33 ms at 60 fps, and large previews keep 60 fps.
+
 ## [0.4.0] - 19 December 2026
 
 - The element at the editor's cursor is outlined in the preview (select mode in reverse). Turn it off with

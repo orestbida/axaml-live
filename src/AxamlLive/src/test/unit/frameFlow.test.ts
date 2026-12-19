@@ -237,3 +237,97 @@ suite("frame flow control: one update at a time", () => {
         assert.deepStrictEqual(sent, ["A"]);
     });
 });
+
+suite("frame flow control: early acknowledgement", () => {
+    test("a frame is acknowledged when it starts arriving, and shown without a second acknowledgement", () => {
+        const { acks, shown, flow, frame } = setup();
+        flow.early(1);
+        assert.deepStrictEqual(acks, [1], "acknowledged from the first bytes");
+        assert.deepStrictEqual(shown, []);
+        frame(1);
+        assert.deepStrictEqual(acks, [1]);
+        assert.deepStrictEqual(shown, [1]);
+        assert.strictEqual(flow.earlyMismatches, 0);
+    });
+
+    test("no early acknowledgement while an update is in flight (it would reach the new window and block it)", () => {
+        const { acks, shown, flow, frame } = setup();
+        frame(5);
+        flow.update(() => undefined);
+        flow.early(6);
+        assert.deepStrictEqual(acks, [5]);
+        frame(6); // held until the result
+        flow.updateResult(false);
+        assert.deepStrictEqual(acks, [5], "a frame of the replaced window is dropped, not acknowledged");
+        assert.deepStrictEqual(shown, [5]);
+    });
+
+    test("an early acknowledgement sent before an update is not repeated for the replaced window", () => {
+        const { acks, shown, flow, frame } = setup();
+        frame(6);
+        flow.early(7);
+        flow.update(() => undefined);
+        frame(7); // the rest of it arrives after the update was sent: held, it belongs to the old window
+        flow.updateResult(false);
+        frame(1); // the new window's first frame
+        assert.deepStrictEqual(acks, [6, 7, 1]);
+        assert.deepStrictEqual(shown, [6, 1]);
+    });
+
+    test("the frame rate limit still applies: a frame that is not due is not acknowledged early", () => {
+        const { clock, acks, flow, frame } = setup(10); // 100 ms per frame
+        flow.early(1);
+        frame(1);
+        clock.advance(20);
+        flow.early(2);
+        assert.deepStrictEqual(acks, [1], "not due yet");
+        frame(2);
+        clock.advance(100);
+        assert.deepStrictEqual(acks, [1, 2], "acknowledged when due");
+    });
+
+    test("a different sequence id than announced is acknowledged normally and counted", () => {
+        const { acks, shown, flow, frame } = setup();
+        flow.early(3);
+        frame(4);
+        assert.deepStrictEqual(acks, [3, 4]);
+        assert.deepStrictEqual(shown, [4]);
+        assert.strictEqual(flow.earlyMismatches, 1);
+    });
+});
+
+suite("frame flow control: paused (native window open)", () => {
+    test("no frames are acknowledged or shown while paused; the newest is shown on resume", () => {
+        const { acks, shown, flow, frame } = setup();
+        frame(1);
+        flow.setPaused(true);
+        frame(2);
+        flow.early(3);
+        assert.deepStrictEqual(acks, [1], "the designer renders no more");
+        assert.deepStrictEqual(shown, [1]);
+        flow.setPaused(false);
+        assert.deepStrictEqual(acks, [1, 2]);
+        assert.deepStrictEqual(shown, [1, 2]);
+    });
+
+    test("updates go on while paused; the new window's first frame is shown on resume", () => {
+        const { acks, shown, flow, frame } = setup();
+        frame(7);
+        flow.setPaused(true);
+        flow.update(() => undefined);
+        flow.updateResult(false);
+        frame(1); // the new window's first frame (sent unasked)
+        assert.deepStrictEqual(acks, [7]);
+        flow.setPaused(false);
+        assert.deepStrictEqual(acks, [7, 1]);
+        assert.deepStrictEqual(shown, [7, 1]);
+    });
+
+    test("resuming with no frame waiting acknowledges the last one again (the designer waits for it)", () => {
+        const { acks, flow, frame } = setup();
+        frame(4);
+        flow.setPaused(true);
+        flow.setPaused(false);
+        assert.deepStrictEqual(acks, [4, 4]);
+    });
+});

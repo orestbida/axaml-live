@@ -86,6 +86,23 @@ file, one without, e.g. from `dotnet new avalonia.mvvm` and `dotnet new avalonia
 E2E_SUITE=multiRoot node out/test/e2e/runE2E.js <folder>/multi.code-workspace "<path to Code.exe>"
 ```
 
+### Native window and smoothness
+
+`E2E_SUITE=native` tests the native preview window and `E2E_SUITE=perf` logs where the time goes while an animation
+runs (designer frame intervals, posting, drawing) at a few sizes and zooms. Both run on an app with an
+`AnimationView.axaml` (infinite animations) and a `SettingsView.axaml`:
+
+```
+E2E_SUITE=perf node out/test/e2e/runE2E.js <project> "<path to Code.exe>"
+```
+
+How frames are paced: the designer renders one frame per acknowledgement (stop-and-wait). A frame is acknowledged from
+its first bytes, so its transfer overlaps the next render. While frames come, the webview's display refreshes send
+`tick <ms>` to the designer hook (`VsyncTicks.cs`), which stops Avalonia's own 16 ms render timer and advances
+animations by exactly one frame period per tick; that timer drifts against a 60 Hz display. When the ticks stop
+(panel hidden, nothing moving, fps limit under 20) the hook starts the timer again. Measured with `perf`: drawing
+frames as they arrive beats holding them for an even pace on screen (the content time then jitters).
+
 ### Remote (WSL)
 
 The same tests run with the extension host on Linux and the UI on Windows (Remote - WSL extension required):

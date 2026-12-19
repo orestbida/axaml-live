@@ -18,6 +18,10 @@ export function averageLuminance(rgba: Uint8Array): number {
 /**
  * Caps the previewer frame rate: the designer sends the next frame only after the previous one is acknowledged,
  * so delaying the acknowledgement limits FPS (and CPU usage).
+ *
+ * The designer renders on its own timer (~16 ms), and only once acknowledged. A frame that is almost due is
+ * acknowledged at once: holding it back for the last millisecond or two makes the designer miss its next tick and
+ * wait a whole one, so a 60 fps limit gave frames 16 and 33 ms apart (visible stutter).
  */
 export class FrameRateLimiter {
     private last: number | undefined;
@@ -27,13 +31,23 @@ export class FrameRateLimiter {
         this.fps = fps;
     }
 
+    /** Whether a frame received at `now` would be acknowledged at once (delay() would return 0); changes nothing. */
+    due(now: number): boolean {
+        if (this.fps <= 0 || this.last === undefined) {
+            return true;
+        }
+        const interval = 1000 / this.fps;
+        return now >= this.last + interval - Math.min(interval / 4, 8);
+    }
+
     /** Milliseconds to wait before acknowledging a frame received at `now`. */
     delay(now: number): number {
         if (this.fps <= 0) {
             return 0;
         }
         const interval = 1000 / this.fps;
-        if (this.last === undefined || now >= this.last + interval) {
+        const slack = Math.min(interval / 4, 8);
+        if (this.last === undefined || now >= this.last + interval - slack) {
             this.last = now;
             return 0;
         }
@@ -149,4 +163,47 @@ export function cropRows(data: Uint8Array, width: number, r: Rect): Uint8Array {
         out.set(data.subarray(start, start + r.width * 4), y * r.width * 4);
     }
     return out;
+}
+
+/** Summary of timing samples (milliseconds). */
+export interface TimingSummary {
+    count: number;
+    avg: number;
+    p50: number;
+    p95: number;
+    max: number;
+}
+
+/** Keeps the most recent timing samples (a ring) for the debug state: per-stage costs of the frame pipeline. */
+export class TimingStats {
+    private readonly _samples: number[] = [];
+    private _next = 0;
+    constructor(private readonly _size = 300) {}
+
+    add(ms: number) {
+        if (this._samples.length < this._size) {
+            this._samples.push(ms);
+        } else {
+            this._samples[this._next] = ms;
+            this._next = (this._next + 1) % this._size;
+        }
+    }
+
+    reset() {
+        this._samples.length = 0;
+        this._next = 0;
+    }
+
+    summary(): TimingSummary {
+        const s = [...this._samples].sort((a, b) => a - b);
+        const at = (q: number) => (s.length ? s[Math.min(s.length - 1, Math.floor(q * s.length))] : 0);
+        const round = (v: number) => Math.round(v * 10) / 10;
+        return {
+            count: s.length,
+            avg: round(s.length ? s.reduce((a, b) => a + b, 0) / s.length : 0),
+            p50: round(at(0.5)),
+            p95: round(at(0.95)),
+            max: round(s.length ? s[s.length - 1] : 0),
+        };
+    }
 }

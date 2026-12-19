@@ -54,11 +54,35 @@ internal static class StartupHook {
                 var parts = line.Trim().Split(' ');
                 if (parts.Length == 2 && parts[0] == "tree" && Inspector.Current is { } inspector) {
                     inspector.PostTree(parts[1]);
+                } else if (parts.Length == 2 && parts[0] == "tick" && s_ticks != null
+                           && double.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var period)) {
+                    s_ticks.Tick(period);
+                } else if (parts.Length == 2 && parts[0] == "ticks" && Inspector.Current is { } current) {
+                    s_ticks ??= new VsyncTicks(current.AvaloniaBase);
+                    s_ticks.SetOn(parts[1] == "on");
+                } else if (parts.Length == 1 && parts[0] == "stats") {
+                    Write(Stats());
                 }
             }
         } catch (Exception e) {
             Write("{\"kind\":\"error\",\"message\":" + Json.String(e.Message) + "}");
         }
+    }
+
+    /// <summary>The display's refreshes drive the designer's frames ("ticks on", "tick &lt;ms&gt;"; see VsyncTicks).</summary>
+    static VsyncTicks? s_ticks;
+
+    /// <summary>"stats": garbage collections and allocations of the designer process (performance tests).</summary>
+    static string Stats() {
+        // GC.GetTotalPauseDuration and GC.GetTotalAllocatedBytes are newer than netstandard2.0
+        var pause = typeof(GC).GetMethod("GetTotalPauseDuration", Type.EmptyTypes)?.Invoke(null, null) is TimeSpan t ? t.TotalMilliseconds : -1;
+        var allocated = typeof(GC).GetMethod("GetTotalAllocatedBytes", new[] { typeof(bool) })?.Invoke(null, new object[] { false }) is long a ? a : -1;
+        var loh = AppContext.GetData("GCLOHThreshold");
+        return "{\"kind\":\"stats\",\"gen0\":" + GC.CollectionCount(0) + ",\"gen1\":" + GC.CollectionCount(1) + ",\"gen2\":" + GC.CollectionCount(2)
+            + ",\"pauseMs\":" + Math.Round(pause, 1).ToString(System.Globalization.CultureInfo.InvariantCulture)
+            + ",\"allocatedMB\":" + (allocated / (1024 * 1024))
+            + ",\"lohThreshold\":" + Json.String(loh?.ToString() ?? Environment.GetEnvironmentVariable("DOTNET_GCLOHThreshold") ?? "")
+            + ",\"ticks\":" + Json.String(s_ticks?.Status ?? "off") + "}";
     }
 
     /// <summary>One line on stdout; lines of the UI thread and the command thread never mix.</summary>
@@ -75,6 +99,8 @@ internal static class StartupHook {
         object? _lastRoot;
         const int MaxTreeNodes = 5000;
         readonly Assembly _base;
+
+        public Assembly AvaloniaBase => _base;
         readonly MethodInfo _hitTest;
         readonly MethodInfo _visualParent;
         readonly MethodInfo _translatePoint;
@@ -123,6 +149,7 @@ internal static class StartupHook {
             Write("{\"kind\":\"ready\"}");
             return true;
         }
+
 
         public void OnNext(object e) {
             try {
